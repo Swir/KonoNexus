@@ -13,6 +13,13 @@ packaging job runs the test suite before building its static-CRT executables.
 The Android workflow separately checks JNI, builds the AAR and runs its emulator
 transport tests. Require all applicable checks for the exact candidate commit.
 
+After a Windows tester is published, a fresh Windows runner downloads the release
+ZIP, checks its SHA-256 hashes and matches its build identity to the release tag.
+It runs the packaged probe against signed synthetic loopback reports and tests
+concurrent pair and matrix writes. To repeat this check for an existing tester,
+run **Verify published Windows tester** in GitHub Actions and enter its package
+version, for example `0.1.0-alpha.32`.
+
 Regression coverage includes concurrent identity initialization, preservation of
 invalid existing keys, concurrent routing-cache replacement, invalid timer
 configuration, tester command recovery and socket release after shutdown. The
