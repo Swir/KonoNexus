@@ -1,4 +1,4 @@
-# KonoNexus Alpha.32 External Test Procedure
+# KonoNexus Alpha.33 External Test Procedure
 
 Status: controlled testing candidate.
 
@@ -189,7 +189,9 @@ Collect available row bundles into a deterministic manifest. Pass their paths as
 powershell.exe -ExecutionPolicy Bypass -File .\Verify-KonoNexusEvidence.ps1 -PairFiles ".\same-lan.json;.\home-nat-pair.json" -MatrixOutput .\wan-matrix.json -RequireReady
 ```
 
-The pair verifier rejects reports produced by different tester builds. The manifest rejects mixed tester builds, duplicate scenarios, modified bundles and any endpoint report reused under another scenario. The helper always supplies the packaged exact-build guard to the probe and immediately verifies every created pair or matrix. The probe prints `TESTER_BUILD` for every verified report, pair and non-empty matrix so the evidence can be matched to the qualified GitHub commit. It also prints `MISSING_SCENARIOS`, `INELIGIBLE_SCENARIOS` and `MANUAL_REVIEW_READY`. Readiness becomes `1` only when all seven scenarios contain separate eligible report pairs. This means the set is ready for human inspection of the physical hosts, carriers, router/NAT setup and captures; it is not an automatic claim that the roadmap gate is closed.
+The pair verifier rejects reports produced by different tester builds. The manifest rejects mixed tester builds, duplicate scenarios, modified bundles and any endpoint report reused under another scenario. The helper checks the packaged build identity before writing a pair or matrix and immediately verifies the resulting file. A build mismatch leaves an existing output file intact. Relative output paths use the current PowerShell directory.
+
+The probe prints `TESTER_BUILD` for every verified report, pair and non-empty matrix so the evidence can be matched to the qualified GitHub commit. It also prints `MISSING_SCENARIOS`, `INELIGIBLE_SCENARIOS` and `MANUAL_REVIEW_READY`. Readiness becomes `1` only when all seven scenarios contain separate eligible report pairs. This means the set is ready for human inspection of the physical hosts, carriers, router/NAT setup and captures; it is not an automatic claim that the roadmap gate is closed.
 
 Version-1 reports do not contain a shared signed run/session identifier. `PAIR_VALID=1` therefore proves signature, build, reciprocal NodeID, eligibility and timestamp-skew consistency, but not by itself that the two files came from one jointly observed physical run. For every accepted row, record one operator run ID, synchronized UTC start/end times, the exact network setup and hashes of both GUI captures; visually confirm both endpoints participated in that same run. Never pair reports only because the verifier accepts them.
 

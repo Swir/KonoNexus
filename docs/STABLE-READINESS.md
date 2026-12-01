@@ -1,6 +1,7 @@
 # Stable release readiness
 
-The 0.1.0-alpha.32 candidate updates relay selection and file replacement on Windows.
+The 0.1.0-alpha.33 candidate checks the tester build before replacing an evidence
+file and respects the operator's current PowerShell directory for relative paths.
 It remains a prerelease until the existing physical network acceptance
 matrix has been completed and reviewed. A passing local suite or build does not
 establish that two unrelated NATs can communicate.
@@ -18,7 +19,7 @@ ZIP, checks its SHA-256 hashes and matches its build identity to the release tag
 It runs the packaged probe against signed synthetic loopback reports and tests
 concurrent pair and matrix writes. To repeat this check for an existing tester,
 run **Verify published Windows tester** in GitHub Actions and enter its package
-version, for example `0.1.0-alpha.32`.
+version, for example `0.1.0-alpha.33`.
 
 Regression coverage includes concurrent identity initialization, preservation of
 invalid existing keys, concurrent routing-cache replacement, invalid timer

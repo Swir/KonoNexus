@@ -158,11 +158,7 @@ async fn run() -> Result<()> {
 
     if let Some(path) = args.verify_matrix.as_deref() {
         let manifest = WanTestMatrixManifest::read_verified(path)?;
-        let tester_build = manifest
-            .bundles
-            .first()
-            .map(|bundle| bundle.report_a.evidence.tester_version.as_str())
-            .unwrap_or("none");
+        let tester_build = matrix_tester_build(&manifest);
         ensure_expected_tester_build(args.expected_tester_build.as_deref(), tester_build)?;
         println!("MATRIX_VALID=1");
         println!("MATRIX_SCHEMA={}@{}", manifest.domain, manifest.version);
@@ -194,6 +190,10 @@ async fn run() -> Result<()> {
             .map(|path| WanTestPairBundle::read_verified(path))
             .collect::<Result<Vec<_>>>()?;
         let manifest = WanTestMatrixManifest::new(bundles)?;
+        ensure_expected_tester_build(
+            args.expected_tester_build.as_deref(),
+            matrix_tester_build(&manifest),
+        )?;
         manifest.write_atomic(output)?;
         println!("MATRIX_CREATED={}", output.display());
         println!("BUNDLE_COUNT={}", manifest.bundles.len());
@@ -227,6 +227,10 @@ async fn run() -> Result<()> {
         let report_a = SignedWanTestReport::read_verified(&args.pair_report[0])?;
         let report_b = SignedWanTestReport::read_verified(&args.pair_report[1])?;
         let bundle = WanTestPairBundle::new(report_a, report_b, scenario, network_label)?;
+        ensure_expected_tester_build(
+            args.expected_tester_build.as_deref(),
+            &bundle.report_a.evidence.tester_version,
+        )?;
         bundle.write_atomic(output)?;
         println!("PAIR_CREATED={}", output.display());
         println!(
@@ -249,7 +253,7 @@ async fn run() -> Result<()> {
     }
     if args.expected_tester_build.is_some() {
         anyhow::bail!(
-            "--expected-tester-build requires --verify-report, --verify-pair, or --verify-matrix"
+            "--expected-tester-build requires --verify-report, --verify-pair, --verify-matrix, --pair-report, or --matrix-pair"
         );
     }
 
@@ -392,6 +396,14 @@ async fn run() -> Result<()> {
 
     transport.shutdown().await;
     Ok(())
+}
+
+fn matrix_tester_build(manifest: &WanTestMatrixManifest) -> &str {
+    manifest
+        .bundles
+        .first()
+        .map(|bundle| bundle.report_a.evidence.tester_version.as_str())
+        .unwrap_or("none")
 }
 
 fn ensure_expected_tester_build(expected: Option<&str>, actual: &str) -> Result<()> {

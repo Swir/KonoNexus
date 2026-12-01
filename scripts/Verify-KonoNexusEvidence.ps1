@@ -96,10 +96,10 @@ function Resolve-EvidenceFile {
     )
 
     $resolved = Resolve-Path -LiteralPath $Path
-    if (-not (Test-Path -LiteralPath $resolved.Path -PathType Leaf)) {
+    if ($resolved.Provider.Name -ne "FileSystem" -or -not (Test-Path -LiteralPath $resolved.Path -PathType Leaf)) {
         throw "Evidence path is not a file: $Path"
     }
-    return $resolved.Path
+    return $resolved.ProviderPath
 }
 
 function Resolve-OutputFile {
@@ -108,7 +108,15 @@ function Resolve-OutputFile {
         [string] $Path
     )
 
-    return [IO.Path]::GetFullPath($Path)
+    $provider = $null
+    $drive = $null
+    $outputPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath(
+        $Path, [ref] $provider, [ref] $drive
+    )
+    if ($provider.Name -ne "FileSystem") {
+        throw "Output path must use the FileSystem provider: $Path"
+    }
+    return $outputPath
 }
 
 function Invoke-KonoNexusProbe {
@@ -117,10 +125,12 @@ function Invoke-KonoNexusProbe {
         [string[]] $Arguments
     )
 
-    $output = @(& $probe @Arguments 2>&1)
+    # Keep native diagnostics on stderr even when the caller captures stdout.
+    $PSNativeCommandUseErrorActionPreference = $false
+    $output = @(& $probe @Arguments)
     $exitCode = $LASTEXITCODE
     if ($exitCode -ne 0) {
-        $output | ForEach-Object { Write-Output $_ }
+        $output | ForEach-Object { [Console]::Error.WriteLine($_) }
         exit $exitCode
     }
     return $output
@@ -159,7 +169,8 @@ switch ($PSCmdlet.ParameterSetName) {
                 "--pair-report", $reportAPath, $reportBPath,
                 "--scenario", $Scenario,
                 "--network-label", $NetworkLabel,
-                "--pair-output", $pairOutputPath
+                "--pair-output", $pairOutputPath,
+                "--expected-tester-build", $expectedBuild
             ))
         $creationOutput | ForEach-Object { Write-Output $_ }
 
@@ -186,7 +197,7 @@ switch ($PSCmdlet.ParameterSetName) {
             )
         }
         $matrixOutputPath = Resolve-OutputFile -Path $MatrixOutput
-        $matrixArguments += @("--matrix-output", $matrixOutputPath)
+        $matrixArguments += @("--matrix-output", $matrixOutputPath, "--expected-tester-build", $expectedBuild)
 
         $creationOutput = @(Invoke-KonoNexusProbe -Arguments $matrixArguments)
         $creationOutput | ForEach-Object { Write-Output $_ }

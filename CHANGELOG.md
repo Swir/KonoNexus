@@ -4,6 +4,11 @@ Development log for KonoNexus.
 
 ## Unreleased
 
+## 0.1.0-alpha.33 — Windows evidence verification
+
+- Resolve relative pair and matrix output paths against the operator's current PowerShell directory.
+- Check the qualified tester build before writing either output. A mismatched report or pair leaves an existing output file intact.
+
 ## 0.1.0-alpha.32 — relay selection and Windows writes
 
 - Exclude relay circuits from active routes when their connection to the relay has expired.
