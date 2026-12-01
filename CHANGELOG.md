@@ -4,6 +4,11 @@ Development log for KonoNexus.
 
 ## Unreleased
 
+## 0.1.0-alpha.31 — concurrent evidence writes
+
+- Keep both signed reports when two saves use the same timestamp and target. The second report receives a numbered filename.
+- Use separate temporary files when writers replace the same pair bundle or matrix manifest. Readers see a complete JSON document.
+
 ## 0.1.0-alpha.30 — stability hardening
 
 - Reject local/private/reserved observations and loopback paths as WAN evidence,

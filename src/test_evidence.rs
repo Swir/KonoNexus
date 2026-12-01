@@ -1,3 +1,4 @@
+use crate::atomic_file::{stage_file, write_atomic};
 use crate::identity::node_id_from_public_key;
 use crate::{
     FilterCellStatus, NatFilteringEvidence, NatMappingBehavior, NetworkDiagnostics, NodeIdentity,
@@ -265,23 +266,7 @@ impl WanTestPairBundle {
     }
 
     pub fn write_atomic(&self, path: &Path) -> Result<()> {
-        self.verify()?;
-        if let Some(parent) = path
-            .parent()
-            .filter(|parent| !parent.as_os_str().is_empty())
-        {
-            fs::create_dir_all(parent)
-                .with_context(|| format!("failed to create {}", parent.display()))?;
-        }
-        let file_name = path
-            .file_name()
-            .context("WAN pair output must include a file name")?
-            .to_string_lossy();
-        let temporary_path = path.with_file_name(format!(".{file_name}.tmp"));
-        fs::write(&temporary_path, self.to_pretty_json()?)
-            .with_context(|| format!("failed to write {}", temporary_path.display()))?;
-        fs::rename(&temporary_path, path)
-            .with_context(|| format!("failed to publish {}", path.display()))
+        write_atomic(path, self.to_pretty_json()?.as_bytes())
     }
 
     pub fn read_verified(path: &Path) -> Result<Self> {
@@ -412,23 +397,7 @@ impl WanTestMatrixManifest {
     }
 
     pub fn write_atomic(&self, path: &Path) -> Result<()> {
-        self.verify()?;
-        if let Some(parent) = path
-            .parent()
-            .filter(|parent| !parent.as_os_str().is_empty())
-        {
-            fs::create_dir_all(parent)
-                .with_context(|| format!("failed to create {}", parent.display()))?;
-        }
-        let file_name = path
-            .file_name()
-            .context("WAN matrix output must include a file name")?
-            .to_string_lossy();
-        let temporary_path = path.with_file_name(format!(".{file_name}.tmp"));
-        fs::write(&temporary_path, self.to_pretty_json()?)
-            .with_context(|| format!("failed to write {}", temporary_path.display()))?;
-        fs::rename(&temporary_path, path)
-            .with_context(|| format!("failed to publish {}", path.display()))
+        write_atomic(path, self.to_pretty_json()?.as_bytes())
     }
 
     pub fn read_verified(path: &Path) -> Result<Self> {
@@ -591,9 +560,6 @@ impl SignedWanTestReport {
     }
 
     pub fn write_atomic(&self, directory: &Path) -> Result<PathBuf> {
-        self.verify()?;
-        fs::create_dir_all(directory)
-            .with_context(|| format!("failed to create {}", directory.display()))?;
         let target_hint: String = self
             .evidence
             .target_node_id
@@ -601,17 +567,26 @@ impl SignedWanTestReport {
             .filter(char::is_ascii_alphanumeric)
             .take(16)
             .collect();
-        let file_name = format!(
-            "KonoNexus-WAN-{}-{}.json",
+        let stem = format!(
+            "KonoNexus-WAN-{}-{}",
             self.evidence.generated_unix_ms, target_hint
         );
-        let final_path = directory.join(&file_name);
-        let temporary_path = directory.join(format!(".{file_name}.tmp"));
-        fs::write(&temporary_path, self.to_pretty_json()?)
-            .with_context(|| format!("failed to write {}", temporary_path.display()))?;
-        fs::rename(&temporary_path, &final_path)
-            .with_context(|| format!("failed to publish {}", final_path.display()))?;
-        Ok(final_path)
+        let mut path = directory.join(format!("{stem}.json"));
+        let mut pending = stage_file(&path, self.to_pretty_json()?.as_bytes())?;
+        for suffix in 1u64.. {
+            match pending.persist_noclobber(&path) {
+                Ok(()) => return Ok(path),
+                Err(error) if error.error.kind() == std::io::ErrorKind::AlreadyExists => {
+                    pending = error.path;
+                    path = directory.join(format!("{stem}-{suffix}.json"));
+                }
+                Err(error) => {
+                    return Err(error.error)
+                        .with_context(|| format!("failed to publish {}", path.display()))
+                }
+            }
+        }
+        bail!("exhausted report filenames for {stem}")
     }
 
     pub fn read_verified(path: &Path) -> Result<Self> {
@@ -1000,6 +975,77 @@ mod tests {
             generated + 2_000,
         )
         .unwrap()
+    }
+
+    #[test]
+    fn same_millisecond_reports_keep_distinct_verified_files() {
+        let temp = tempfile::tempdir().unwrap();
+        let target = NodeIdentity::generate().node_id();
+        let snap = snapshot(target.clone(), None);
+        let gate = std::sync::Barrier::new(4);
+        std::thread::scope(|scope| {
+            let mut handles = Vec::new();
+            for _ in 0..4 {
+                handles.push(scope.spawn(|| {
+                    let report = SignedWanTestReport::signed_at(
+                        &NodeIdentity::generate(),
+                        &target,
+                        &snap,
+                        1,
+                        1,
+                        0,
+                        1.0,
+                        "test",
+                        1000,
+                    )
+                    .unwrap();
+                    gate.wait();
+                    let path = report.write_atomic(temp.path()).unwrap();
+                    (report, path)
+                }));
+            }
+            let mut paths = BTreeSet::new();
+            for handle in handles {
+                let (report, path) = handle.join().unwrap();
+                assert_eq!(SignedWanTestReport::read_verified(&path).unwrap(), report);
+                assert!(paths.insert(path));
+            }
+            assert!(paths.contains(
+                &temp
+                    .path()
+                    .join(format!("KonoNexus-WAN-1000-{}.json", &target[..16]))
+            ));
+        });
+        assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 4);
+    }
+
+    #[test]
+    fn concurrent_pair_and_matrix_writes_leave_complete_evidence_and_neighbor_files() {
+        let temp = tempfile::tempdir().unwrap();
+        let pair_path = temp.path().join("pair.json");
+        let matrix_path = temp.path().join("matrix.json");
+        for name in [".pair.json.tmp", ".matrix.json.tmp"] {
+            fs::write(temp.path().join(name), b"preserve").unwrap();
+        }
+        let gate = std::sync::Barrier::new(4);
+        std::thread::scope(|scope| {
+            for n in 1..=4 {
+                let pair = eligible_bundle(WanTestScenario::HomeNatPair, n);
+                let matrix = WanTestMatrixManifest::at(vec![pair.clone()], 1000).unwrap();
+                let (gate, pair_path, matrix_path) = (&gate, &pair_path, &matrix_path);
+                scope.spawn(move || {
+                    gate.wait();
+                    pair.write_atomic(pair_path).unwrap();
+                    WanTestPairBundle::read_verified(pair_path).unwrap();
+                    matrix.write_atomic(matrix_path).unwrap();
+                    WanTestMatrixManifest::read_verified(matrix_path).unwrap();
+                });
+            }
+        });
+        for name in [".pair.json.tmp", ".matrix.json.tmp"] {
+            assert_eq!(fs::read(temp.path().join(name)).unwrap(), b"preserve");
+        }
+        assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 4);
     }
 
     #[test]

@@ -30,7 +30,7 @@ Windows Network Tester 0.1.0-alpha.30, captured from the running Windows applica
 | Item | Status |
 |---|---|
 | Current stage | Alpha / controlled network-testing candidate |
-| Source version | `0.1.0-alpha.30` |
+| Source version | `0.1.0-alpha.31` |
 | Roadmap | **48 / 49 = 98.0%** |
 | Core | Rust 2021 |
 | Current tester focus | Windows two-PC Internet testing |
@@ -108,7 +108,7 @@ The examples below document protocol flows that are already present in this bran
 
 ## Releases
 
-There is **no stable KonoNexus 1.0 release yet**. The active source/testing candidate is `0.1.0-alpha.30`. Release readiness depends on the remaining roadmap, integration and real multi-network evidence rather than source-only CI. See [stable release readiness](docs/STABLE-READINESS.md) for the remaining acceptance work.
+The active testing candidate is `0.1.0-alpha.31`. The [stable release checklist](docs/STABLE-READINESS.md) tracks the outstanding tests on physical networks.
 
 ## Principles
 
@@ -370,7 +370,7 @@ Fragment reassembly, message IDs, retries, deduplication, and ACKs are path-inde
 
 ## Testing candidate
 
-Alpha.26 is the current build state intended for controlled testing on separate computers.
+On both Windows PCs, download the same tester ZIP from [GitHub Releases](https://github.com/Swir/KonoNexus/releases), extract it and run `KonoNexus-Network-Tester.exe`. Follow the [two-PC test procedure](docs/TESTING.md#4-windows-gui-wan-test) to collect signed reports.
 
 The Windows GUI writes an Ed25519-signed JSON result after every completed test. The bundled console probe independently verifies each result, combines two reciprocal fresh reports into a matrix-row bundle, and collects unique row bundles into a deterministic seven-scenario manifest. The manifest rejects reused endpoint reports and reports missing or ineligible scenarios. `MANUAL_REVIEW_READY=1` means the evidence set is complete enough for human review; it never closes the roadmap gate automatically. Scenario and network labels remain operator-supplied metadata, while the embedded endpoint reports are independently signed.
 

@@ -1,7 +1,7 @@
 # Stable release readiness
 
-The 0.1.0-alpha.30 candidate contains startup, persistence and tester recovery
-fixes. It remains a prerelease until the existing physical network acceptance
+The 0.1.0-alpha.31 candidate updates how the tester saves signed evidence.
+It remains a prerelease until the existing physical network acceptance
 matrix has been completed and reviewed. A passing local suite or build does not
 establish that two unrelated NATs can communicate.
 
@@ -23,7 +23,7 @@ backpressure and mesh churn.
 
 | Scenario | Required evidence | Current status |
 | --- | --- | --- |
-| Same LAN | Reciprocal reports and physical host/run notes | Not supplied for this candidate |
+| Same LAN | Reciprocal reports, direct LAN path, public endpoint observations and physical host/run notes | Not supplied for this candidate |
 | Two home networks | Reciprocal reports, ISP/router setup | Not supplied |
 | Home to mobile | Reciprocal reports, carrier/setup | Not supplied |
 | Two mobile/CGNAT networks | Reciprocal reports, reachable mesh entry and selected path | Not supplied |
