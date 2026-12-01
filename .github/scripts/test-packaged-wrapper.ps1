@@ -14,7 +14,7 @@ if ($fixtureBuild -eq $packageBuild) { throw 'The loopback fixture must have a d
 
 # Exercise the shipped files with a synthetic manifest in a fresh test directory.
 $scratch = New-Item -ItemType Directory -Path $ScratchDir
-$sessionDir = New-Item -ItemType Directory -Path (Join-Path $scratch.FullName 'session')
+$sessionDir = New-Item -ItemType Directory -Path (Join-Path $scratch.FullName 'session [loopback]')
 $processDir = New-Item -ItemType Directory -Path (Join-Path $scratch.FullName 'process')
 foreach ($file in 'Verify-KonoNexusEvidence.ps1', 'kononexus_probe.exe') {
     Copy-Item -LiteralPath (Join-Path $packagePath $file) -Destination $scratch.FullName

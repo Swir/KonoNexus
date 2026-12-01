@@ -89,34 +89,25 @@ if ($expectedBuild -notmatch '^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?\+git\.[0-9a-f]{
     throw "Invalid qualified-build identity in $buildManifest"
 }
 
-function Resolve-EvidenceFile {
+function Resolve-EvidencePath {
     param(
         [Parameter(Mandatory)]
-        [string] $Path
-    )
-
-    $resolved = Resolve-Path -LiteralPath $Path
-    if ($resolved.Provider.Name -ne "FileSystem" -or -not (Test-Path -LiteralPath $resolved.Path -PathType Leaf)) {
-        throw "Evidence path is not a file: $Path"
-    }
-    return $resolved.ProviderPath
-}
-
-function Resolve-OutputFile {
-    param(
-        [Parameter(Mandatory)]
-        [string] $Path
+        [string] $Path,
+        [switch] $ExistingFile
     )
 
     $provider = $null
     $drive = $null
-    $outputPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath(
+    $nativePath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath(
         $Path, [ref] $provider, [ref] $drive
     )
     if ($provider.Name -ne "FileSystem") {
-        throw "Output path must use the FileSystem provider: $Path"
+        throw "Evidence path must use the FileSystem provider: $Path"
     }
-    return $outputPath
+    if ($ExistingFile -and -not [IO.File]::Exists($nativePath)) {
+        throw "Evidence path is not a file: $Path"
+    }
+    return $nativePath
 }
 
 function Invoke-KonoNexusProbe {
@@ -140,30 +131,30 @@ $verificationOutput = @()
 
 switch ($PSCmdlet.ParameterSetName) {
     "Report" {
-        $reportPath = Resolve-EvidenceFile -Path $Report
+        $reportPath = Resolve-EvidencePath -Path $Report -ExistingFile
         $verificationOutput = @(Invoke-KonoNexusProbe -Arguments @(
                 "--verify-report", $reportPath,
                 "--expected-tester-build", $expectedBuild
             ))
     }
     "Pair" {
-        $pairPath = Resolve-EvidenceFile -Path $Pair
+        $pairPath = Resolve-EvidencePath -Path $Pair -ExistingFile
         $verificationOutput = @(Invoke-KonoNexusProbe -Arguments @(
                 "--verify-pair", $pairPath,
                 "--expected-tester-build", $expectedBuild
             ))
     }
     "Matrix" {
-        $matrixPath = Resolve-EvidenceFile -Path $Matrix
+        $matrixPath = Resolve-EvidencePath -Path $Matrix -ExistingFile
         $verificationOutput = @(Invoke-KonoNexusProbe -Arguments @(
                 "--verify-matrix", $matrixPath,
                 "--expected-tester-build", $expectedBuild
             ))
     }
     "CreatePair" {
-        $reportAPath = Resolve-EvidenceFile -Path $ReportA
-        $reportBPath = Resolve-EvidenceFile -Path $ReportB
-        $pairOutputPath = Resolve-OutputFile -Path $PairOutput
+        $reportAPath = Resolve-EvidencePath -Path $ReportA -ExistingFile
+        $reportBPath = Resolve-EvidencePath -Path $ReportB -ExistingFile
+        $pairOutputPath = Resolve-EvidencePath -Path $PairOutput
 
         $creationOutput = @(Invoke-KonoNexusProbe -Arguments @(
                 "--pair-report", $reportAPath, $reportBPath,
@@ -193,10 +184,10 @@ switch ($PSCmdlet.ParameterSetName) {
         foreach ($pairFile in $pairFileValues) {
             $matrixArguments += @(
                 "--matrix-pair",
-                (Resolve-EvidenceFile -Path $pairFile)
+                (Resolve-EvidencePath -Path $pairFile -ExistingFile)
             )
         }
-        $matrixOutputPath = Resolve-OutputFile -Path $MatrixOutput
+        $matrixOutputPath = Resolve-EvidencePath -Path $MatrixOutput
         $matrixArguments += @("--matrix-output", $matrixOutputPath, "--expected-tester-build", $expectedBuild)
 
         $creationOutput = @(Invoke-KonoNexusProbe -Arguments $matrixArguments)
