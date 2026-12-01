@@ -41,7 +41,8 @@ try {
     # Trailing whitespace keeps both JSON documents valid and detects a rewrite with identical inputs.
     Set-Content -LiteralPath $manifest -Value $packageBuild -Encoding ASCII
     foreach ($entry in @($pairArgs, $matrixArgs)) {
-        $path = if ($entry.PairOutput) { $entry.PairOutput } else { $entry.MatrixOutput }
+        $relativePath = if ($entry.PairOutput) { $entry.PairOutput } else { $entry.MatrixOutput }
+        $path = Join-Path $sessionDir.FullName $relativePath
         Add-Content -LiteralPath $path -Value ' ' -Encoding ASCII
         $before = (Get-FileHash -LiteralPath $path).Hash
         & $wrapper @entry
