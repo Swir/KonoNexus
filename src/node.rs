@@ -2627,6 +2627,15 @@ impl KonoNode {
                 .get(&target_node_id)
                 .is_some_and(|state| state.round_exhausted(&candidates));
             if round_exhausted && !punch_active {
+                // The final coordinator request can finish before its parallel DHT
+                // lookup. Preserve the target intent until that query's deadline.
+                if self
+                    .active_dht_queries
+                    .values()
+                    .any(|query| query.target_node_id == target_node_id && query.expires_at > now)
+                {
+                    continue;
+                }
                 self.auto_rendezvous.remove(&target_node_id);
                 self.pending_dht_queries.remove(&target_node_id);
                 if self.node_id().as_str() < target_node_id.as_str() {
@@ -6509,63 +6518,54 @@ mod tests {
         sender_node_id: &str,
         target_node_id: &str,
         counters: &RuntimeMeshCounters,
+        diagnostics: [&NetworkDiagnosticsHandle; 2],
         payload: Vec<u8>,
     ) {
         let message_id = sender
             .send(target_node_id.to_owned(), payload.clone())
             .await
             .unwrap();
-        let (received, receipt) = tokio::join!(
-            time::timeout(Duration::from_secs(45), async {
-                loop {
-                    if let Some(incoming) = receiver.recv().await {
-                        if incoming.peer_node_id == sender_node_id && incoming.data == payload {
-                            break incoming;
+        let mut received = false;
+        let mut delivered = false;
+        let result = time::timeout(Duration::from_secs(45), async {
+            while !received || !delivered {
+                tokio::select! {
+                    incoming = receiver.recv(), if !received => {
+                        let incoming = incoming.context("receiver channel closed")?;
+                        received = incoming.peer_node_id == sender_node_id && incoming.message_id == message_id && incoming.data == payload;
+                    }
+                    event = sender.next_event(), if !delivered => {
+                        match event.context("sender channel closed")? {
+                            RelayAppEvent::Delivered(receipt) if receipt.message_id == message_id && receipt.peer_node_id == target_node_id => delivered = true,
+                            RelayAppEvent::Failed(failure) if failure.message_id == message_id && failure.peer_node_id == target_node_id => anyhow::bail!("{:?}", failure.reason),
+                            _ => {}
                         }
                     }
                 }
-            }),
-            time::timeout(Duration::from_secs(45), async {
-                loop {
-                    if let Some(delivered) = sender.recv_receipt().await {
-                        if delivered.peer_node_id == target_node_id
-                            && delivered.message_id == message_id
-                        {
-                            break delivered;
-                        }
-                    }
-                }
-            })
+            }
+            anyhow::Ok(())
+        }).await;
+        let error = match result {
+            Ok(Ok(())) => return,
+            Ok(Err(error)) => error.to_string(),
+            Err(_) => "45-second delivery deadline reached".to_owned(),
+        };
+        let route_to = |diagnostic: &NetworkDiagnosticsHandle, peer: &str| {
+            diagnostic
+                .snapshot()
+                .active_paths
+                .into_iter()
+                .find(|path| path.peer_node_id == peer)
+        };
+        panic!(
+            "{}: {error}; message {message_id} from {sender_node_id} to {target_node_id}; payload received {received}; receipt received {delivered}; sender path {:?}; receiver path {:?}; correlated FINDs {}; exact NODES responses {}; record received at sender {}",
+            String::from_utf8_lossy(&payload),
+            route_to(diagnostics[0], target_node_id),
+            route_to(diagnostics[1], sender_node_id),
+            counters.finds.lock().unwrap().iter().filter(|(origin, target, _)| origin == sender_node_id && target == target_node_id).count(),
+            counters.nodes.lock().unwrap().iter().filter(|(origin, target, _)| origin == sender_node_id && target == target_node_id).count(),
+            counters.received_records.lock().unwrap().contains(&(sender_node_id.to_owned(), target_node_id.to_owned()))
         );
-        assert!(
-            received.is_ok(),
-            "timed out receiving RelayApp payload from {sender_node_id} to {target_node_id}; correlated FINDs {}; exact NODES responses {}; records received at sender {}",
-            counters
-                .finds
-                .lock()
-                .expect("mesh DHT find counter poisoned")
-                .iter()
-                .filter(|(origin, target, _)| {
-                    origin == sender_node_id && target == target_node_id
-                })
-                .count(),
-            counters
-                .nodes
-                .lock()
-                .expect("mesh DHT nodes counter poisoned")
-                .iter()
-                .filter(|(origin, target, _)| {
-                    origin == sender_node_id && target == target_node_id
-                })
-                .count(),
-            counters
-                .received_records
-                .lock()
-                .expect("mesh record counter poisoned")
-                .contains(&(sender_node_id.to_owned(), target_node_id.to_owned()))
-        );
-        assert_eq!(received.unwrap().data, payload);
-        assert_eq!(receipt.unwrap().message_id, message_id);
     }
 
     fn two_mesh_apps_mut(
@@ -6933,6 +6933,82 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn final_rendezvous_attempt_preserves_an_inflight_exact_lookup_until_its_deadline() {
+        let mut node = KonoNode::bind(
+            NodeIdentity::generate(),
+            "127.0.0.1:0".parse().unwrap(),
+            vec![],
+            Duration::from_secs(2),
+        )
+        .await
+        .unwrap();
+        let hub = NodeIdentity::generate();
+        let hub_socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let hub_endpoint = hub_socket.local_addr().unwrap();
+        establish_test_peer(&mut node, hub_endpoint, &hub);
+        node.routing
+            .observe(hub.node_id(), hub_endpoint, Instant::now());
+        let target_socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let target_endpoint = target_socket.local_addr().unwrap();
+        let _endpoints = TestLoopbackDhtEndpoints::register(vec![target_endpoint]);
+
+        for reply_in_time in [true, false] {
+            let target = NodeIdentity::generate();
+            let target_id = target.node_id();
+            node.queue_auto_rendezvous(target_id.clone());
+            node.drive_auto_rendezvous().await;
+            node.drive_dht_queries().await;
+            let (&query_id, query) = node
+                .active_dht_queries
+                .iter_mut()
+                .find(|(_, query)| query.target_node_id == target_id)
+                .unwrap();
+            assert!(query.expected_responders.contains_key(&hub_endpoint));
+            if !reply_in_time {
+                query.expires_at = Instant::now();
+            }
+            node.drive_auto_rendezvous().await;
+            if reply_in_time {
+                let origin_node_id = node.node_id();
+                let record = PeerRecord::signed(&target, vec![target_endpoint]).unwrap();
+                let attestations = (0..MIN_ENDPOINT_ATTESTATION_OBSERVERS)
+                    .map(|_| {
+                        EndpointAttestation::signed(
+                            &NodeIdentity::generate(),
+                            target_id.clone(),
+                            target_endpoint,
+                        )
+                        .unwrap()
+                    })
+                    .collect();
+                let session_id = node.sessions[&hub_endpoint].current_session_id().to_owned();
+                node.handle_secure_payload(
+                    hub_endpoint,
+                    &hub.node_id(),
+                    &session_id,
+                    SecurePayload::DhtNodes {
+                        query_id,
+                        origin_node_id,
+                        target_node_id: target_id.clone(),
+                        records: vec![record],
+                        attestations,
+                    },
+                )
+                .await
+                .unwrap();
+                assert_eq!(
+                    node.connect_candidate_groups[&target_id].candidates(),
+                    &[target_endpoint]
+                );
+            } else {
+                assert!(!node.pending_dht_queries.contains(&target_id));
+                assert!(!node.auto_rendezvous.contains_key(&target_id));
+                assert!(!node.connect_candidate_groups.contains_key(&target_id));
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn dht_activation_prioritizes_only_exactly_attested_ipv6_endpoints() {
         let mut node = KonoNode::bind(
             NodeIdentity::generate(),
@@ -7275,30 +7351,33 @@ mod tests {
         );
     }
 
+    fn test_session(local: &str, remote: &str) -> SessionSlot {
+        let pending = PendingHandshake::new(local.to_owned());
+        let (session, _) = respond_handshake(
+            local,
+            remote,
+            pending.handshake_id(),
+            &pending.public_key_hex(),
+        )
+        .unwrap();
+        SessionSlot::new(session)
+    }
+
+    fn establish_test_peer(node: &mut KonoNode, endpoint: SocketAddr, peer: &NodeIdentity) {
+        let admission = WireEnvelope::signed(peer, 1, MessageBody::Ping { token: 1 }).unwrap();
+        node.record_peer(&admission, endpoint);
+        node.sessions
+            .insert(endpoint, test_session(&node.node_id(), &peer.node_id()));
+        node.confirmed_sessions.insert(endpoint);
+    }
+
     fn establish_test_relay(
         node: &mut KonoNode,
         endpoint: SocketAddr,
         circuit_id: u64,
         target: &str,
     ) {
-        let local = node.node_id();
-        let relay = NodeIdentity::generate();
-        let admission = WireEnvelope::signed(&relay, 1, MessageBody::Ping { token: 1 }).unwrap();
-        node.record_peer(&admission, endpoint);
-        let make_session = |remote: &str| {
-            let pending = PendingHandshake::new(local.clone());
-            let (session, _) = respond_handshake(
-                &local,
-                remote,
-                pending.handshake_id(),
-                &pending.public_key_hex(),
-            )
-            .unwrap();
-            SessionSlot::new(session)
-        };
-        node.sessions
-            .insert(endpoint, make_session(&relay.node_id()));
-        node.confirmed_sessions.insert(endpoint);
+        establish_test_peer(node, endpoint, &NodeIdentity::generate());
         node.relay_paths.insert(
             (endpoint, circuit_id),
             RelayPath {
@@ -7308,8 +7387,10 @@ mod tests {
                 receive_window: SequenceWindow::default(),
             },
         );
-        node.relay_e2e_sessions
-            .insert((endpoint, circuit_id), make_session(target));
+        node.relay_e2e_sessions.insert(
+            (endpoint, circuit_id),
+            test_session(&node.node_id(), target),
+        );
     }
 
     #[tokio::test]
@@ -8491,6 +8572,7 @@ mod tests {
             &node_ids[before_source],
             &node_ids[before_target],
             &counters,
+            [&diagnostics[before_source], &diagnostics[before_target]],
             b"alpha.23 live mesh before churn".to_vec(),
         )
         .await;
@@ -8563,6 +8645,7 @@ mod tests {
             &node_ids[after_source],
             &node_ids[after_target],
             &counters,
+            [&diagnostics[after_source], &diagnostics[after_target]],
             b"alpha.23 live mesh after churn".to_vec(),
         )
         .await;
