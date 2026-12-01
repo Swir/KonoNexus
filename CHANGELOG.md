@@ -4,6 +4,12 @@ Development log for KonoNexus.
 
 ## Unreleased
 
+## 0.1.0-alpha.32 — relay selection and Windows writes
+
+- Exclude relay circuits from active routes when their connection to the relay has expired.
+- Allow the outstanding lookup for a requested peer to finish when the last rendezvous coordinator has been tried.
+- Use Windows extended rename for atomic replacement while compatible readers hold the old file open. Retry briefly when a reader blocks deletion.
+
 ## 0.1.0-alpha.31 — concurrent evidence writes
 
 - Keep both signed reports when two saves use the same timestamp and target. The second report receives a numbered filename.
