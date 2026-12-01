@@ -1,6 +1,6 @@
 [package]
 name = "kononexus"
-version = "0.1.0-alpha.31"
+version = "0.1.0-alpha.32"
 default-run = "kononexus"
 edition = "2021"
 license = "MIT"
@@ -45,6 +45,9 @@ zeroize = "1"
 name = "kononexus_tester"
 path = "src/bin/kononexus_tester.rs"
 required-features = ["tester-gui"]
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem", "Win32_System_WindowsProgramming"] }
 
 [target.'cfg(windows)'.build-dependencies]
 winresource = { version = "0.1", optional = true }

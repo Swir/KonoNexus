@@ -1,4 +1,4 @@
-# KonoNexus Alpha.31 External Test Procedure
+# KonoNexus Alpha.32 External Test Procedure
 
 Status: controlled testing candidate.
 

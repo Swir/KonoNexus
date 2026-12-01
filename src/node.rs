@@ -2750,6 +2750,9 @@ impl KonoNode {
         if encoded.is_empty() || encoded.len() > crate::relay::MAX_RELAY_CELL_BYTES {
             return Err(anyhow!("relay inner packet size is invalid"));
         }
+        if !self.confirmed_sessions.contains(&relay_endpoint) {
+            return Err(anyhow!("relay endpoint has no confirmed session"));
+        }
 
         let sequence = {
             let path = self
@@ -3365,7 +3368,6 @@ impl KonoNode {
     }
 
     fn diagnostics_snapshot(&self) -> Result<NetworkDiagnostics> {
-        let now = Instant::now();
         let authenticated_peer_ids: HashSet<String> = self
             .confirmed_sessions
             .iter()
@@ -3386,17 +3388,23 @@ impl KonoNode {
                 });
             }
         }
-        for ((relay_endpoint, _), path) in &self.relay_paths {
-            if path.expires_at > now
-                && self.relay_e2e_path_for_peer(&path.peer_node_id).is_some()
-                && !active_paths
-                    .iter()
-                    .any(|active| active.peer_node_id == path.peer_node_id)
+        let relay_peers: HashSet<_> = self
+            .relay_paths
+            .values()
+            .map(|path| &path.peer_node_id)
+            .collect();
+        for peer_node_id in relay_peers {
+            if active_paths
+                .iter()
+                .any(|path| &path.peer_node_id == peer_node_id)
             {
+                continue;
+            }
+            if let Some((endpoint, _)) = self.relay_e2e_path_for_peer(peer_node_id) {
                 active_paths.push(PathDiagnostic {
-                    peer_node_id: path.peer_node_id.clone(),
+                    peer_node_id: peer_node_id.clone(),
                     method: PathMethod::Relay,
-                    endpoint: *relay_endpoint,
+                    endpoint,
                 });
             }
         }
@@ -3588,33 +3596,40 @@ impl KonoNode {
             .track((peer_node_id, message_id), route, sent_at);
     }
 
+    fn usable_relay_candidates<'a>(
+        &'a self,
+        peer_node_id: &'a str,
+        now: Instant,
+    ) -> impl Iterator<Item = RelayRouteCandidate> + 'a {
+        self.relay_e2e_sessions.keys().filter_map(move |key| {
+            let path = self.relay_paths.get(key)?;
+            (path.peer_node_id == peer_node_id
+                && path.expires_at > now
+                && self.confirmed_sessions.contains(&key.0))
+            .then_some(RelayRouteCandidate::new(key.0, key.1))
+        })
+    }
+
     fn relay_e2e_candidates_for_peer(&self, peer_node_id: &str) -> Vec<RelayRouteCandidate> {
-        let now = Instant::now();
-        self.relay_e2e_sessions
-            .keys()
-            .filter_map(|(relay_endpoint, circuit_id)| {
-                let path = self.relay_paths.get(&(*relay_endpoint, *circuit_id))?;
-                (path.peer_node_id == peer_node_id && path.expires_at > now)
-                    .then_some(RelayRouteCandidate::new(*relay_endpoint, *circuit_id))
-            })
+        self.usable_relay_candidates(peer_node_id, Instant::now())
             .collect()
     }
 
     fn relay_e2e_path_for_peer(&self, peer_node_id: &str) -> Option<(SocketAddr, u64)> {
-        let mut candidates = self.relay_e2e_candidates_for_peer(peer_node_id);
-        candidates.sort_by_key(|candidate| {
-            (
-                if candidate.relay_endpoint.is_ipv6() {
-                    0_u8
-                } else {
-                    1_u8
-                },
-                candidate.relay_endpoint,
-                candidate.circuit_id,
-            )
-        });
-        candidates
-            .first()
+        let active = self.route_controller.active_route(peer_node_id);
+        self.usable_relay_candidates(peer_node_id, Instant::now())
+            .min_by_key(|candidate| {
+                let route = ControlRoute::Relay {
+                    relay_endpoint: candidate.relay_endpoint,
+                    circuit_id: candidate.circuit_id,
+                };
+                (
+                    Some(route) != active,
+                    candidate.relay_endpoint.is_ipv4(),
+                    candidate.relay_endpoint,
+                    candidate.circuit_id,
+                )
+            })
             .map(|candidate| (candidate.relay_endpoint, candidate.circuit_id))
     }
 
@@ -3635,6 +3650,24 @@ impl KonoNode {
         }
 
         peer_node_id
+    }
+
+    fn forget_outer_session(&mut self, endpoint: SocketAddr) {
+        self.sessions.remove(&endpoint);
+        self.confirmed_sessions.remove(&endpoint);
+        let circuits: Vec<_> = self
+            .relay_paths
+            .keys()
+            .copied()
+            .filter(|key| key.0 == endpoint)
+            .collect();
+        for circuit in circuits {
+            self.remove_client_relay_path(circuit);
+        }
+        self.pending_relay_accepts
+            .retain(|key, _| key.0 != endpoint);
+        self.pending_relay_requests
+            .retain(|_, (relay, _)| *relay != endpoint);
     }
 
     fn persist_routing_cache(&self) -> Result<()> {
@@ -5436,11 +5469,9 @@ impl KonoNode {
     }
 
     fn has_usable_relay_path_for_peer(&self, peer_node_id: &str, now: Instant) -> bool {
-        self.relay_e2e_sessions.keys().any(|key| {
-            self.relay_paths
-                .get(key)
-                .is_some_and(|path| path.peer_node_id == peer_node_id && path.expires_at > now)
-        })
+        self.usable_relay_candidates(peer_node_id, now)
+            .next()
+            .is_some()
     }
 
     fn schedule_auto_relay_failover(
@@ -6127,8 +6158,7 @@ impl KonoNode {
             self.pending_sessions.remove(&previous_endpoint);
             self.responder_session_acks
                 .retain(|(endpoint, _), _| *endpoint != previous_endpoint);
-            self.sessions.remove(&previous_endpoint);
-            self.confirmed_sessions.remove(&previous_endpoint);
+            self.forget_outer_session(previous_endpoint);
             self.pending_rekeys.remove(&previous_endpoint);
             self.responder_rekey_acks
                 .retain(|(endpoint, _), _| *endpoint != previous_endpoint);
@@ -6138,8 +6168,7 @@ impl KonoNode {
 
         if let Some(existing) = self.peers.get(&source) {
             if existing.node_id != envelope.sender_node_id {
-                self.sessions.remove(&source);
-                self.confirmed_sessions.remove(&source);
+                self.forget_outer_session(source);
                 self.pending_sessions.remove(&source);
                 self.pending_rekeys.remove(&source);
                 self.responder_rekey_acks
@@ -6219,8 +6248,7 @@ impl KonoNode {
             self.pending_sessions.remove(&endpoint);
             self.responder_session_acks
                 .retain(|(ack_endpoint, _), _| *ack_endpoint != endpoint);
-            self.sessions.remove(&endpoint);
-            self.confirmed_sessions.remove(&endpoint);
+            self.forget_outer_session(endpoint);
             self.pending_rekeys.remove(&endpoint);
             self.responder_rekey_acks
                 .retain(|(ack_endpoint, _), _| *ack_endpoint != endpoint);
@@ -6283,8 +6311,15 @@ impl KonoNode {
         });
         self.pending_sessions
             .retain(|endpoint, _| self.peers.contains_key(endpoint));
-        self.sessions
-            .retain(|endpoint, _| self.peers.contains_key(endpoint));
+        let expired_sessions: Vec<_> = self
+            .sessions
+            .keys()
+            .copied()
+            .filter(|endpoint| !self.peers.contains_key(endpoint))
+            .collect();
+        for endpoint in expired_sessions {
+            self.forget_outer_session(endpoint);
+        }
         self.confirmed_sessions
             .retain(|endpoint| self.sessions.contains_key(endpoint));
         for session in self.sessions.values_mut() {
@@ -6317,8 +6352,9 @@ impl KonoNode {
             .retain(|_, last| last.elapsed() < Duration::from_secs(60));
         self.discovery_candidates
             .retain(|_, candidate| candidate.expires_at > Instant::now());
-        self.relay_paths
-            .retain(|_, path| path.expires_at > Instant::now());
+        self.relay_paths.retain(|(endpoint, _), path| {
+            path.expires_at > now && self.confirmed_sessions.contains(endpoint)
+        });
         self.relay_e2e_pending
             .retain(|key, _| self.relay_paths.contains_key(key));
         self.relay_e2e_sessions
@@ -7239,6 +7275,89 @@ mod tests {
         );
     }
 
+    fn establish_test_relay(
+        node: &mut KonoNode,
+        endpoint: SocketAddr,
+        circuit_id: u64,
+        target: &str,
+    ) {
+        let local = node.node_id();
+        let relay = NodeIdentity::generate();
+        let admission = WireEnvelope::signed(&relay, 1, MessageBody::Ping { token: 1 }).unwrap();
+        node.record_peer(&admission, endpoint);
+        let make_session = |remote: &str| {
+            let pending = PendingHandshake::new(local.clone());
+            let (session, _) = respond_handshake(
+                &local,
+                remote,
+                pending.handshake_id(),
+                &pending.public_key_hex(),
+            )
+            .unwrap();
+            SessionSlot::new(session)
+        };
+        node.sessions
+            .insert(endpoint, make_session(&relay.node_id()));
+        node.confirmed_sessions.insert(endpoint);
+        node.relay_paths.insert(
+            (endpoint, circuit_id),
+            RelayPath {
+                peer_node_id: target.to_owned(),
+                expires_at: Instant::now() + RELAY_CIRCUIT_TTL,
+                next_send_sequence: 0,
+                receive_window: SequenceWindow::default(),
+            },
+        );
+        node.relay_e2e_sessions
+            .insert((endpoint, circuit_id), make_session(target));
+    }
+
+    #[tokio::test]
+    async fn expired_outer_session_removes_only_its_relay_circuits() {
+        let mut node = KonoNode::bind(
+            NodeIdentity::generate(),
+            "127.0.0.1:0".parse().unwrap(),
+            Vec::new(),
+            Duration::from_secs(1),
+        )
+        .await
+        .unwrap();
+        let target = NodeIdentity::generate().node_id();
+        let lost = "127.0.0.10:47000".parse().unwrap();
+        let live = "127.0.0.11:47000".parse().unwrap();
+        establish_test_relay(&mut node, lost, 1, &target);
+        establish_test_relay(&mut node, live, 2, &target);
+        let now = Instant::now();
+        node.peers.get_mut(&lost).unwrap().last_seen = now - Duration::from_secs(10);
+        node.expire_stale_state();
+        assert!(!node.relay_paths.contains_key(&(lost, 1)));
+        assert!(!node.relay_e2e_sessions.contains_key(&(lost, 1)));
+        assert_eq!(
+            node.relay_e2e_candidates_for_peer(&target),
+            vec![RelayRouteCandidate::new(live, 2)]
+        );
+        let diagnostics = node.diagnostics_snapshot().unwrap();
+        assert_eq!(
+            diagnostics
+                .active_paths
+                .iter()
+                .find(|path| path.peer_node_id == target)
+                .unwrap()
+                .endpoint,
+            live
+        );
+        assert!(diagnostics
+            .active_paths
+            .iter()
+            .all(|path| path.endpoint != lost));
+        assert!(node.has_usable_relay_path_for_peer(&target, now));
+        node.confirmed_sessions.remove(&live);
+        assert!(!node.has_usable_relay_path_for_peer(&target, now));
+        assert!(node.send_relay_inner(live, 2, vec![1]).await.is_err());
+        assert_eq!(node.relay_paths[&(live, 2)].next_send_sequence, 0);
+        assert!(node.schedule_auto_relay_failover_if_needed(target, live, now));
+    }
+
     #[tokio::test]
     async fn relay_loss_migrates_to_authenticated_sibling_without_redial() {
         let mut node = KonoNode::bind(
@@ -7255,26 +7374,7 @@ mod tests {
         let now = Instant::now();
 
         for (relay_endpoint, circuit_id) in [(relay_one, 1_u64), (relay_two, 2_u64)] {
-            let local_node_id = node.node_id();
-            let pending = PendingHandshake::new(local_node_id.clone());
-            let (session, _) = respond_handshake(
-                &local_node_id,
-                &peer_node_id,
-                pending.handshake_id(),
-                &pending.public_key_hex(),
-            )
-            .unwrap();
-            node.relay_paths.insert(
-                (relay_endpoint, circuit_id),
-                RelayPath {
-                    peer_node_id: peer_node_id.clone(),
-                    expires_at: now + RELAY_CIRCUIT_TTL,
-                    next_send_sequence: 0,
-                    receive_window: SequenceWindow::default(),
-                },
-            );
-            node.relay_e2e_sessions
-                .insert((relay_endpoint, circuit_id), SessionSlot::new(session));
+            establish_test_relay(&mut node, relay_endpoint, circuit_id, &peer_node_id);
         }
 
         let first_candidates = node.relay_e2e_candidates_for_peer(&peer_node_id);
@@ -8472,6 +8572,7 @@ mod tests {
             &counters,
         );
 
+        let stopped_endpoints: HashSet<_> = stopped.iter().map(|index| endpoints[*index]).collect();
         for (index, diagnostic) in diagnostics.iter().enumerate().take(NODE_COUNT) {
             if stopped.contains(&index) {
                 continue;
@@ -8483,12 +8584,12 @@ mod tests {
                 assert_eq!(snapshot.authenticated_peers, surviving_leaf_count);
             }
             assert!(snapshot.dht_records <= crate::dht::DEFAULT_DHT_MAX_RECORDS);
-            let stopped_endpoints: HashSet<_> =
-                stopped.iter().map(|index| endpoints[*index]).collect();
-            assert!(snapshot
-                .active_paths
-                .iter()
-                .all(|path| !stopped_endpoints.contains(&path.endpoint)));
+            for path in &snapshot.active_paths {
+                assert!(
+                    !stopped_endpoints.contains(&path.endpoint),
+                    "node {index} reports a stopped endpoint after churn: {path:?}"
+                );
+            }
         }
 
         for task in &mut tasks.0 {

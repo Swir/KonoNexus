@@ -1,6 +1,6 @@
 # Stable release readiness
 
-The 0.1.0-alpha.31 candidate updates how the tester saves signed evidence.
+The 0.1.0-alpha.32 candidate updates relay selection and file replacement on Windows.
 It remains a prerelease until the existing physical network acceptance
 matrix has been completed and reviewed. A passing local suite or build does not
 establish that two unrelated NATs can communicate.

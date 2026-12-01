@@ -30,7 +30,7 @@ Windows Network Tester 0.1.0-alpha.30, captured from the running Windows applica
 | Item | Status |
 |---|---|
 | Current stage | Alpha / controlled network-testing candidate |
-| Source version | `0.1.0-alpha.31` |
+| Source version | `0.1.0-alpha.32` |
 | Roadmap | **48 / 49 = 98.0%** |
 | Core | Rust 2021 |
 | Current tester focus | Windows two-PC Internet testing |
@@ -108,7 +108,7 @@ The examples below document protocol flows that are already present in this bran
 
 ## Releases
 
-The active testing candidate is `0.1.0-alpha.31`. The [stable release checklist](docs/STABLE-READINESS.md) tracks the outstanding tests on physical networks.
+The active testing candidate is `0.1.0-alpha.32`. The [stable release checklist](docs/STABLE-READINESS.md) tracks the outstanding tests on physical networks.
 
 ## Principles
 
