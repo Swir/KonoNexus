@@ -1,4 +1,4 @@
-# KonoNexus Alpha.30 External Test Procedure
+# KonoNexus Alpha.31 External Test Procedure
 
 Status: controlled testing candidate.
 
@@ -115,6 +115,8 @@ the same reachable coordinator (replace the example address):
 `--peer` may be repeated. Both testers must establish authenticated sessions with
 the coordinator before it can help them rendezvous or relay. This option does not
 create a public coordinator or make an unreachable peer reachable.
+
+For a `same_lan` matrix row on a private LAN, both PCs also need a public endpoint observation. An authenticated KonoNexus peer outside the LAN can supply one. Confirm that each signed report shows the direct LAN path to the other PC and a public `observed_external_endpoint` before submitting the pair. A successful LAN delivery with only private observations still documents the local test.
 
 For separate identities on one machine, use a distinct state directory and UDP
 port for each instance:

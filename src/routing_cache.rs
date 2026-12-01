@@ -1,3 +1,4 @@
+use crate::atomic_file::write_atomic;
 use crate::dht::{
     dht_network_group, routing_bucket_index, DHT_BUCKET_COUNT, DHT_BUCKET_NETWORK_GROUP_LIMIT,
     DHT_BUCKET_SIZE,
@@ -7,7 +8,6 @@ use serde::{Deserialize, Serialize};
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::io::Write;
 use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -320,46 +320,6 @@ fn normalize_bucket_entries(
     }
 
     normalized
-}
-
-fn write_atomic(path: &Path, encoded: &[u8]) -> Result<()> {
-    let parent = path
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    fs::create_dir_all(parent).with_context(|| format!("failed to create {}", parent.display()))?;
-    let mut pending = tempfile::NamedTempFile::new_in(parent)
-        .context("failed to create temporary routing cache")?;
-    pending
-        .write_all(encoded)
-        .context("failed to write routing cache")?;
-    pending
-        .as_file()
-        .sync_all()
-        .context("failed to sync routing cache")?;
-    let mut pending = pending.into_temp_path();
-    let mut retries = 0;
-    loop {
-        match pending.persist(path) {
-            Ok(()) => return Ok(()),
-            Err(error) if retries < 20 && cache_replace_is_busy(&error.error) => {
-                // Windows can briefly deny replacement while another reader or
-                // rename still holds the old destination. Keep the complete
-                // temporary file and retry, never remove the old snapshot.
-                pending = error.path;
-                retries += 1;
-                std::thread::sleep(Duration::from_millis(5));
-            }
-            Err(error) => {
-                return Err(error.error)
-                    .with_context(|| format!("failed to commit routing cache {}", path.display()))
-            }
-        }
-    }
-}
-
-fn cache_replace_is_busy(error: &std::io::Error) -> bool {
-    cfg!(windows) && matches!(error.raw_os_error(), Some(5 | 32 | 33))
 }
 
 fn cache_endpoint_allowed(endpoint: SocketAddr) -> bool {

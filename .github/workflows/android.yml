@@ -65,6 +65,15 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 35
     steps:
+      - name: Configure emulator CPU acceleration
+        run: |
+          if [[ -c /dev/kvm ]]; then
+            sudo chgrp "$(id -gn)" /dev/kvm
+            sudo chmod g+rw /dev/kvm
+            test -r /dev/kvm && test -w /dev/kvm
+          else
+            echo "ANDROID_I_WANT_MY_TCG=yes" >> "$GITHUB_ENV"
+          fi
       - uses: actions/checkout@v4
       - uses: actions/setup-java@v5
         with:
@@ -125,6 +134,7 @@ jobs:
           cores: 2
           ram-size: 2048M
           heap-size: 512M
+          emulator-boot-timeout: 900
           disable-animations: false
           script: bash .github/scripts/run-android-emulator.sh
       - name: Upload emulator reports
