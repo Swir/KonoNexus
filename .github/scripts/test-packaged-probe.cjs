@@ -9,7 +9,7 @@ const { setTimeout: delay } = require('node:timers/promises');
 const { promisify } = require('node:util');
 
 const run = promisify(execFile);
-const fixtureBuild = 'synthetic-loopback-fixture-v1';
+const fixtureBuild = '0.0.0-synthetic-loopback+git.' + '0'.repeat(40);
 const labels = Array.from({ length: 8 }, (_, index) => `loopback writer ${index}`);
 
 function requireLines(output, ...expected) {

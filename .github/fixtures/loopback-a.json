@@ -3,9 +3,9 @@
     "domain": "kononexus/wan-test-evidence",
     "version": 1,
     "generated_unix_ms": 1704067200000,
-    "tester_version": "synthetic-loopback-fixture-v1",
-    "local_node_id": "knp1237c3d695484771eb593e4f969544a4f1058f237",
-    "target_node_id": "knp1ee168d8c919d7f0cc9d90d4b90e103422b6b6d8a",
+    "tester_version": "0.0.0-synthetic-loopback+git.0000000000000000000000000000000000000000",
+    "local_node_id": "knp1ebc88461272dbeacc064ca50ae08d43f7beeca90",
+    "target_node_id": "knp139de06c202d0150a7ce51153cba67656d8d3e486",
     "local_endpoint": "127.0.0.1:47000",
     "path": {
       "method": "direct",
@@ -30,6 +30,6 @@
     "delivery_passed": true,
     "eligible_for_wan_matrix": false
   },
-  "signer_public_key": "d3c2967fec33a9140ff6a2299a0072bbd647a2c87febf8edafd9608737eba606",
-  "signature": "3fdbd00ae68e5524f2c3fd4b28394b66c4ceda08f3864b58f9f5d4a0f48588469193ec96c5d84e2a37abe3c68a49aceceaf46e441610150ed2f8d26cb223250b"
+  "signer_public_key": "83662e297f56910e8a443afd441f55a2c622bc9e20c630bb0c804138437df5aa",
+  "signature": "7db8ed223a7cb855ac13111da83da4c1c28d250192e4d27dc3227b7aeda21db8f1da434898ef8b409f8f6fd4d0a591ccd19da4bfbe64ec84fc9d2d151f687e0d"
 }

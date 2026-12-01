@@ -15,6 +15,8 @@
 
 **KonoNexus** is an experimental, serverless mesh-networking core for the **KonoNexus Protocol (KNP)**.
 
+[**Download the Windows x64 Network Tester**](https://github.com/Swir/KonoNexus/releases/tag/v0.1.0-alpha.33-tester)
+
 [**Highlights**](#-highlights) · [**Quick Start**](#-quick-start) · [**Roadmap**](#roadmap) · [**Testing**](#testing-candidate)
 
 </div>
@@ -30,7 +32,7 @@ Windows Network Tester 0.1.0-alpha.30, captured from the running Windows applica
 | Item | Status |
 |---|---|
 | Current stage | Alpha / controlled network-testing candidate |
-| Source version | `0.1.0-alpha.32` |
+| Source version | `0.1.0-alpha.33` |
 | Roadmap | **48 / 49 = 98.0%** |
 | Core | Rust 2021 |
 | Current tester focus | Windows two-PC Internet testing |
@@ -108,7 +110,7 @@ The examples below document protocol flows that are already present in this bran
 
 ## Releases
 
-The active testing candidate is `0.1.0-alpha.32`. The [stable release checklist](docs/STABLE-READINESS.md) tracks the outstanding tests on physical networks.
+The active testing candidate is `0.1.0-alpha.33`. The [stable release checklist](docs/STABLE-READINESS.md) tracks the outstanding tests on physical networks.
 
 ## Principles
 
