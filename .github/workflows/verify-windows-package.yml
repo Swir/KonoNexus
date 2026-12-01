@@ -1,0 +1,84 @@
+name: Verify published Windows tester
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Published tester version (for example, 0.1.0-alpha.32)
+        type: string
+        required: true
+  workflow_call:
+    inputs:
+      version:
+        type: string
+        required: true
+      expected_commit:
+        type: string
+        required: true
+  pull_request:
+    paths:
+      - ".github/workflows/verify-windows-package.yml"
+      - ".github/scripts/test-packaged-probe.cjs"
+      - ".github/fixtures/loopback-*.json"
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Run probe from GitHub Releases
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Download release ZIP and verify its contents
+        id: package
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ inputs.version }}
+          EXPECTED_COMMIT: ${{ inputs.expected_commit }}
+          BASE_COMMIT: ${{ github.event.pull_request.base.sha }}
+        run: |
+          $version = $env:VERSION
+          if ($env:BASE_COMMIT) {
+            # Test verifier changes against the published base version.
+            $manifest = gh api -H "Accept: application/vnd.github.raw+json" "repos/$env:GITHUB_REPOSITORY/contents/Cargo.toml?ref=$env:BASE_COMMIT"
+            if ($LASTEXITCODE -ne 0) { throw "Cannot read base package manifest" }
+            $line = $manifest | Select-String '^version\s*=\s*"([^"]+)"' | Select-Object -First 1
+            $version = $line.Matches[0].Groups[1].Value
+          }
+          if ($version -cnotmatch '^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$') { throw "Invalid tester version" }
+          $tag = "v$version-tester"
+          $commit = gh api "repos/$env:GITHUB_REPOSITORY/commits/$tag" --jq .sha
+          if ($LASTEXITCODE -ne 0 -or $commit -cnotmatch '^[0-9a-f]{40}$') { throw "Cannot resolve $tag" }
+          if ($env:EXPECTED_COMMIT -and $commit -cne $env:EXPECTED_COMMIT) { throw "Release tag targets a different commit" }
+          $zip = "KonoNexus-$version-Network-Tester-Windows-x64.zip"
+          $dir = Join-Path $env:RUNNER_TEMP "published-tester"
+          gh release download $tag --repo $env:GITHUB_REPOSITORY --pattern $zip --pattern "$zip.sha256" --dir $dir
+          if ($LASTEXITCODE -ne 0) { throw "Cannot download release assets" }
+          $archive = Join-Path $dir $zip
+          $hash = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ((Get-Content -LiteralPath "$archive.sha256" -Raw).Trim() -cne "$hash *$zip") { throw "ZIP checksum mismatch" }
+          $package = Join-Path $dir 'unpacked'
+          Expand-Archive -LiteralPath $archive -DestinationPath $package
+          $build = (Get-Content -LiteralPath (Join-Path $package 'QUALIFIED-BUILD.txt') -Raw).Trim()
+          if ($build -cne "$version+git.$commit") { throw "ZIP has the wrong build identity" }
+          $sums = Get-Content -LiteralPath (Join-Path $package 'SHA256SUMS.txt')
+          foreach ($file in @('KonoNexus-Network-Tester.exe','kononexus_probe.exe','kononexus_sdk_host.exe','README-TEST.txt','TESTING.md','QUALIFIED-BUILD.txt','Verify-KonoNexusEvidence.ps1')) {
+            $digest = (Get-FileHash -LiteralPath (Join-Path $package $file) -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ($sums -cnotcontains "$digest *$file") { throw "Payload checksum mismatch for $file" }
+          }
+          Write-Host "Verified $tag at $commit (ZIP SHA-256 $hash)"
+          "version=$version" >> $env:GITHUB_OUTPUT
+          "probe=$(Join-Path $package 'kononexus_probe.exe')" >> $env:GITHUB_OUTPUT
+
+      - name: Run version, signature and concurrent publication checks
+        shell: pwsh
+        env:
+          PROBE: ${{ steps.package.outputs.probe }}
+          VERSION: ${{ steps.package.outputs.version }}
+        run: node .github/scripts/test-packaged-probe.cjs $env:PROBE $env:VERSION

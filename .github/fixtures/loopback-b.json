@@ -1,0 +1,35 @@
+{
+  "evidence": {
+    "domain": "kononexus/wan-test-evidence",
+    "version": 1,
+    "generated_unix_ms": 1704067200001,
+    "tester_version": "synthetic-loopback-fixture-v1",
+    "local_node_id": "knp1ee168d8c919d7f0cc9d90d4b90e103422b6b6d8a",
+    "target_node_id": "knp1237c3d695484771eb593e4f969544a4f1058f237",
+    "local_endpoint": "127.0.0.1:47001",
+    "path": {
+      "method": "direct",
+      "endpoint": "127.0.0.1:47000"
+    },
+    "nat": {
+      "observed_external_endpoint": null,
+      "mapping": "unknown",
+      "filtering": "unknown",
+      "contacted_endpoint": "unknown",
+      "same_address_different_port": "unknown",
+      "different_address": "unknown"
+    },
+    "metrics": {
+      "sent": 8,
+      "delivered": 7,
+      "explicit_failed": 0,
+      "timed_out": 1,
+      "average_rtt_ms": 1.5,
+      "packet_loss_percent": 12.5
+    },
+    "delivery_passed": true,
+    "eligible_for_wan_matrix": false
+  },
+  "signer_public_key": "1ee729cae7df47f933b64cbf06652831ec4a84f331771040a98cc436b6b73be9",
+  "signature": "6e35db3550badd59a7303c2080f1d8285ffce5efa8a43c240c5c9bab53854d0736cb7adf1a70a3893cc7ba8e578b531c4d15513d5e352196d58b6a588ceac307"
+}

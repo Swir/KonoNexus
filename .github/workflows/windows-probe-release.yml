@@ -33,6 +33,8 @@ jobs:
   build-windows-tester:
     name: Build Windows x64 GUI tester
     runs-on: windows-latest
+    outputs:
+      published-version: ${{ steps.publish.outputs.version }}
     env:
       RUSTFLAGS: "-C target-feature=+crt-static"
       KONONEXUS_BUILD_COMMIT: ${{ github.sha }}
@@ -216,6 +218,7 @@ jobs:
           if-no-files-found: error
 
       - name: Publish prerelease assets
+        id: publish
         if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
         shell: pwsh
         env:
@@ -237,3 +240,15 @@ jobs:
             }
           }
           gh release upload $tag dist\KonoNexus-Network-Tester.exe dist\kononexus_probe.exe dist\kononexus_sdk_host.exe dist\README-TEST.txt dist\TESTING.md dist\QUALIFIED-BUILD.txt dist\Verify-KonoNexusEvidence.ps1 dist\SHA256SUMS.txt "KonoNexus-$env:PACKAGE_VERSION-Network-Tester-Windows-x64.zip" "KonoNexus-$env:PACKAGE_VERSION-Network-Tester-Windows-x64.zip.sha256" --clobber
+          if ($LASTEXITCODE -ne 0) { throw "Release asset upload failed" }
+          "version=$env:PACKAGE_VERSION" >> $env:GITHUB_OUTPUT
+
+  verify-published-package:
+    needs: build-windows-tester
+    if: needs.build-windows-tester.outputs.published-version != ''
+    permissions:
+      contents: read
+    uses: ./.github/workflows/verify-windows-package.yml
+    with:
+      version: ${{ needs.build-windows-tester.outputs.published-version }}
+      expected_commit: ${{ github.sha }}
