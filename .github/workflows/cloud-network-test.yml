@@ -18,9 +18,9 @@ permissions:
   contents: read
 
 env:
-  CLOUD_SOURCE_COMMIT: 14b639c5551791708839500564e557da7b55a4d1
-  RELEASE_COMMIT: 6e0881a0c8a1e995310ce7754f0fb36a74143156
-  RELEASE_TAG: v0.1.0-alpha.35-tester
+  CLOUD_SOURCE_COMMIT: 08d9bbe5cb77d225aeabcf9f1a01acb868f5794c
+  RELEASE_COMMIT: 08d9bbe5cb77d225aeabcf9f1a01acb868f5794c
+  RELEASE_TAG: v0.1.0-alpha.36-tester
 
 jobs:
   routed-nat:
@@ -63,7 +63,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          $version = '0.1.0-alpha.35'
+          $version = '0.1.0-alpha.36'
           $zip = "KonoNexus-$version-Network-Tester-Windows-x64.zip"
           $release = gh release view $env:RELEASE_TAG --repo $env:GITHUB_REPOSITORY --json assets,isPrerelease | ConvertFrom-Json
           if ($LASTEXITCODE -or !$release.isPrerelease) { throw 'Could not verify the published prerelease' }
