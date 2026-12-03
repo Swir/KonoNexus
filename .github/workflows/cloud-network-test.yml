@@ -331,7 +331,11 @@ jobs:
               errors=0
               if jq -e --arg name "$ARTIFACT" 'any(.artifacts[]; .name == $name and .expired == false)' <<<"$listing" >/dev/null; then
                 incoming=$(mktemp -d "$KN_OUTPUT/receive.XXXXXXXX")
-                timeout 15s gh run download "$GITHUB_RUN_ID" -R "$GITHUB_REPOSITORY" -n "$ARTIFACT" -D "$incoming"
+                # A new artifact can be listed before its download becomes available.
+                if ! timeout 15s gh run download "$GITHUB_RUN_ID" -R "$GITHUB_REPOSITORY" -n "$ARTIFACT" -D "$incoming"; then
+                  sleep 3
+                  continue
+                fi
                 test -f "$incoming/ready.json"
                 test "$(wc -c < "$incoming/ready.json")" -le 4096
                 mv "$incoming/ready.json" "$KN_OUTPUT/peer-prepared.json"
@@ -395,7 +399,7 @@ jobs:
                 summary=$(jq -c '{ready,elapsed_ms,method,ip_matches,port_matches}' "$file")
               else
                 summary=$(jq -c '{status,reason,elapsed_ms,exchange_sha256,progress:(.progress |
-                  {phase,request_received,reply_received,finish_received,last_send_confirmed,send_failure})}' "$file")
+                  {phase,request_received,reply_received,finish_received,measured_send_confirmed,send_failure})}' "$file")
               fi
               echo "Runner $KN_PAIR_ROLE $stage: $summary" | tee -a "$GITHUB_STEP_SUMMARY"
             else
