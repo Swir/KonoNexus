@@ -38,7 +38,8 @@ use crate::routing_cache::{
 };
 use crate::security::{CookieGuard, ReplayGuard, SequenceWindow};
 use crate::session::{
-    respond_handshake, FilteringMatrixFailure, PendingHandshake, SecurePayload, SessionSlot,
+    respond_handshake, FilteringMatrixFailure, PendingHandshake, SecurePayload, SecureSession,
+    SessionSlot,
 };
 use anyhow::{anyhow, bail, Context, Result};
 use rand::random;
@@ -274,12 +275,12 @@ struct PendingSessionAttempt {
     next_retry_at: Instant,
 }
 
-#[derive(Debug, Clone)]
 struct ResponderSessionAck {
     peer_node_id: String,
     initiator_public_key: String,
     responder_public_key: String,
     expires_at: Instant,
+    replacement: Option<SecureSession>,
 }
 
 struct PendingRekeyAttempt {
@@ -1137,8 +1138,12 @@ impl KonoNode {
                 handshake_id,
                 ephemeral_public_key,
             } => {
-                if !self.peers.contains_key(&source) {
-                    debug!(%source, "ignoring session init from unadmitted peer");
+                if self
+                    .peers
+                    .get(&source)
+                    .is_none_or(|peer| peer.node_id != sender_node_id)
+                {
+                    debug!(%source, "ignoring session init from unadmitted identity");
                     return Ok(());
                 }
 
@@ -1153,7 +1158,7 @@ impl KonoNode {
                 }
 
                 let ack_key = (source, handshake_id);
-                if let Some(cached) = self.responder_session_acks.get(&ack_key).cloned() {
+                if let Some(cached) = self.responder_session_acks.get(&ack_key) {
                     if cached.expires_at > Instant::now()
                         && cached.peer_node_id == sender_node_id
                         && cached.initiator_public_key == ephemeral_public_key
@@ -1162,7 +1167,7 @@ impl KonoNode {
                             source,
                             MessageBody::SessionAck {
                                 handshake_id,
-                                ephemeral_public_key: cached.responder_public_key,
+                                ephemeral_public_key: cached.responder_public_key.clone(),
                             },
                         )
                         .await?;
@@ -1176,14 +1181,13 @@ impl KonoNode {
                     }
                 }
 
-                self.pending_sessions.remove(&source);
                 let (session, responder_public_key) = respond_handshake(
                     &local_node_id,
                     &sender_node_id,
                     handshake_id,
                     &ephemeral_public_key,
                 )?;
-                let session_id = session.session_id().to_owned();
+                self.pending_sessions.remove(&source);
 
                 if self.responder_session_acks.len() >= MAX_SESSION_RESPONDER_ACKS {
                     if let Some(oldest) = self
@@ -1196,6 +1200,16 @@ impl KonoNode {
                     }
                 }
 
+                // An initiator can receive the ACK for its own proposal before the other
+                // peer's delayed SessionInit. Keep its working keys until the peer proves
+                // it adopted the proposed replacement by sending an authenticated frame.
+                let replacement = match self.sessions.entry(source) {
+                    std::collections::hash_map::Entry::Vacant(entry) => {
+                        entry.insert(SessionSlot::new(session));
+                        None
+                    }
+                    std::collections::hash_map::Entry::Occupied(_) => Some(session),
+                };
                 self.responder_session_acks.insert(
                     ack_key,
                     ResponderSessionAck {
@@ -1203,6 +1217,7 @@ impl KonoNode {
                         initiator_public_key: ephemeral_public_key.clone(),
                         responder_public_key: responder_public_key.clone(),
                         expires_at: Instant::now() + SESSION_RESPONDER_ACK_TTL,
+                        replacement,
                     },
                 );
 
@@ -1214,14 +1229,6 @@ impl KonoNode {
                     },
                 )
                 .await?;
-                self.sessions.insert(source, SessionSlot::new(session));
-
-                info!(
-                    peer = %sender_node_id,
-                    %source,
-                    %session_id,
-                    "encrypted KNP session established as responder"
-                );
             }
             MessageBody::SessionAck {
                 handshake_id,
@@ -1281,23 +1288,15 @@ impl KonoNode {
                     return Ok(());
                 }
 
-                let payload = match self.sessions.get_mut(&source) {
-                    Some(session) => {
-                        if session.peer_node_id() != sender_node_id.as_str() {
-                            debug!(
-                                %source,
-                                peer = %sender_node_id,
-                                expected_peer = %session.peer_node_id(),
-                                "ignoring secure frame from identity not bound to session"
-                            );
-                            return Ok(());
-                        }
-                        session.decrypt(&session_id, sequence, &ciphertext, Instant::now())?
-                    }
-                    None => {
-                        debug!(%source, "ignoring secure frame without established session");
-                        return Ok(());
-                    }
+                let Some(payload) = self.decrypt_direct_frame(
+                    source,
+                    &sender_node_id,
+                    &session_id,
+                    sequence,
+                    &ciphertext,
+                )?
+                else {
+                    return Ok(());
                 };
 
                 // A fresh frame that passed signature, identity binding, AEAD
@@ -1520,6 +1519,71 @@ impl KonoNode {
         Ok(())
     }
 
+    fn decrypt_direct_frame(
+        &mut self,
+        source: SocketAddr,
+        sender: &str,
+        session_id: &str,
+        sequence: u64,
+        ciphertext: &str,
+    ) -> Result<Option<SecurePayload>> {
+        let Some(slot) = self.sessions.get_mut(&source) else {
+            return Ok(None);
+        };
+        if slot.peer_node_id() != sender {
+            debug!(%source, peer = %sender, "ignoring secure frame from identity not bound to session");
+            return Ok(None);
+        }
+        let now = Instant::now();
+        if slot.current_session_id() == session_id {
+            return slot
+                .decrypt(session_id, sequence, ciphertext, now)
+                .map(Some);
+        }
+        let candidate = self
+            .responder_session_acks
+            .iter_mut()
+            .find_map(|((endpoint, _), ack)| {
+                let proposed = ack.replacement.as_ref()?;
+                (*endpoint == source
+                    && ack.expires_at > now
+                    && proposed.session_id() == session_id
+                    && proposed.peer_node_id() == sender)
+                    .then_some(ack)
+            });
+        let Some(ack) = candidate else {
+            // Includes authenticated in-flight messages on the previous key during rekey grace.
+            return slot
+                .decrypt(session_id, sequence, ciphertext, now)
+                .map(Some);
+        };
+        let proposed = ack
+            .replacement
+            .as_mut()
+            .expect("matched replacement session");
+        let payload = proposed.decrypt(session_id, sequence, ciphertext)?;
+        let deadline = ack.expires_at;
+        let confirmed = ack
+            .replacement
+            .take()
+            .expect("authenticated replacement session");
+        slot.rotate(confirmed, now, SESSION_REKEY_GRACE)?;
+        // Older, unconfirmed proposals cannot roll back this session. More recent
+        // proposals may still belong to a legitimate peer restart.
+        self.responder_session_acks
+            .retain(|(endpoint, _), proposal| {
+                *endpoint != source
+                    || proposal.replacement.is_none()
+                    || proposal.expires_at > deadline
+            });
+        self.pending_rekeys.remove(&source);
+        self.responder_rekey_acks
+            .retain(|(endpoint, _), _| *endpoint != source);
+        self.last_rekey.insert(source, now);
+        info!(peer = %sender, "authenticated direct session replacement");
+        Ok(Some(payload))
+    }
+
     async fn handle_secure_payload(
         &mut self,
         source: SocketAddr,
@@ -1570,6 +1634,15 @@ impl KonoNode {
                     }
                 }
 
+                // A cached retry can be acknowledged on the previous key. Only the
+                // current session may initiate a new rotation after a replacement.
+                if self
+                    .sessions
+                    .get(&source)
+                    .is_none_or(|slot| slot.current_session_id() != incoming_session_id)
+                {
+                    return Ok(());
+                }
                 let (new_session, responder_public_key) = respond_handshake(
                     &local_node_id,
                     sender_node_id,
@@ -3712,6 +3785,8 @@ impl KonoNode {
     }
 
     fn forget_outer_session(&mut self, endpoint: SocketAddr) {
+        self.responder_session_acks
+            .retain(|(addr, _), _| *addr != endpoint);
         self.datagram_reassembly.remove_endpoint(endpoint);
         self.sessions.remove(&endpoint);
         self.confirmed_sessions.remove(&endpoint);
@@ -6216,8 +6291,6 @@ impl KonoNode {
             self.peers.remove(&previous_endpoint);
             self.cookie_cache.remove(&previous_endpoint);
             self.pending_sessions.remove(&previous_endpoint);
-            self.responder_session_acks
-                .retain(|(endpoint, _), _| *endpoint != previous_endpoint);
             self.forget_outer_session(previous_endpoint);
             self.pending_rekeys.remove(&previous_endpoint);
             self.responder_rekey_acks
@@ -6234,8 +6307,6 @@ impl KonoNode {
                 self.responder_rekey_acks
                     .retain(|(endpoint, _), _| *endpoint != source);
                 self.last_rekey.remove(&source);
-                self.responder_session_acks
-                    .retain(|(endpoint, _), _| *endpoint != source);
                 self.routing.remove_endpoint(source);
             }
         }
@@ -6306,8 +6377,6 @@ impl KonoNode {
             self.peers.remove(&endpoint);
             self.cookie_cache.remove(&endpoint);
             self.pending_sessions.remove(&endpoint);
-            self.responder_session_acks
-                .retain(|(ack_endpoint, _), _| *ack_endpoint != endpoint);
             self.forget_outer_session(endpoint);
             self.pending_rekeys.remove(&endpoint);
             self.responder_rekey_acks
@@ -6548,6 +6617,9 @@ fn local_features() -> Vec<String> {
         "secure-ping-pong".to_owned(),
     ]
 }
+
+#[cfg(test)]
+mod session_continuity_tests;
 
 #[cfg(test)]
 mod tests {

@@ -37,6 +37,8 @@ A new ordinary inbound peer must return a stateless HMAC-SHA256 endpoint cookie 
 
 Admitted peers use ephemeral X25519 key agreement authenticated by the signed outer envelope. HKDF-SHA256 derives separate directional keys from a transcript containing both NodeIDs, the handshake ID, and both ephemeral public keys. Secure payloads use ChaCha20-Poly1305. Each receive direction maintains a 128-sequence sliding replay window: authenticated frames may arrive out of order while duplicate sequence numbers and frames older than the window are rejected. The initiator may retransmit the same `SESSION_INIT` after a one-second timeout, up to four total attempts. The responder caches the corresponding ACK for ten seconds and re-sends the same responder ephemeral public key for a matching duplicate. Responder-side queued encrypted work is released only after an authenticated encrypted frame confirms that the initiator completed the session.
 
+Starting with alpha.36, when a confirmed peer at the same endpoint initiates a new handshake, the responder continues using the active session while it sends the new ACK. It switches keys when it receives an encrypted frame that authenticates with the proposed session. This lets data already in flight arrive while a peer reconnects.
+
 ## 5. External endpoint observation
 
 A receiver of HELLO reports the sender's observed UDP source endpoint in HELLO_ACK. The sender stores this as an observation attributed to that peer NodeID.
