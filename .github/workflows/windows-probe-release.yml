@@ -215,7 +215,7 @@ jobs:
           node-version: '24'
 
       - name: Test the candidate SDK host before publication
-        run: node .github/scripts/test-packaged-transport.cjs dist/kononexus_sdk_host.exe
+        run: node .github/scripts/test-packaged-transport.cjs dist/kononexus_sdk_host.exe --limit-udp
 
       - name: Upload workflow artifact
         uses: actions/upload-artifact@v4

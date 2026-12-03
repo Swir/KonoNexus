@@ -18,6 +18,17 @@ NodeID = "knp1" || HEX(SHA-256(Ed25519PublicKey)[0..20])
 
 All KNP outer control messages are carried in Ed25519-signed envelopes. NodeID/public-key binding, signature verification, timestamp skew, and bounded nonce replay checks are applied before control processing.
 
+### UDP datagram size
+
+Starting with alpha.35, two neighbors can advertise `datagram_segments_v1` in
+signed discovery. After session confirmation, the sender splits an encrypted,
+signed wire record larger than 1,232 bytes into separately signed datagrams.
+Each segment fits within a 1,232-byte UDP payload. The receiver checks the
+signer against its established session, enforces assembly size and time limits,
+then verifies the original record's signature, nonce and encrypted contents.
+The limit applies to each negotiated hop. Discovery and communication with
+older neighbors use the original wire format.
+
 ## 3. Admission
 
 A new ordinary inbound peer must return a stateless HMAC-SHA256 endpoint cookie before normal peer admission. The cookie binds the observed UDP source endpoint and a rotating time bucket.

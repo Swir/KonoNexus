@@ -1,6 +1,7 @@
 use crate::candidate_group::{
     CandidateAction, CandidateGroup, CANDIDATE_GROUP_TTL, MAX_ACTIVE_CANDIDATE_GROUPS,
 };
+use crate::datagram_segments::{self, DatagramReassembly, MAX_SEGMENT_DATAGRAM_BYTES};
 use crate::dht::{
     dht_endpoint_publishable, dht_network_group, endpoint_publishable, node_id_closer_to_target,
     prioritize_network_group_diversity, DhtNetworkGroup, DhtTable, EndpointAttestation,
@@ -574,6 +575,7 @@ pub struct KonoNode {
     peers: HashMap<SocketAddr, PeerInfo>,
     cookie_cache: HashMap<SocketAddr, String>,
     replay_guard: ReplayGuard,
+    datagram_reassembly: DatagramReassembly,
     cookie_guard: CookieGuard,
     pending_sessions: HashMap<SocketAddr, PendingSessionAttempt>,
     responder_session_acks: HashMap<(SocketAddr, u64), ResponderSessionAck>,
@@ -671,6 +673,7 @@ impl KonoNode {
             peers: HashMap::new(),
             cookie_cache: HashMap::new(),
             replay_guard: ReplayGuard::default(),
+            datagram_reassembly: DatagramReassembly::default(),
             cookie_guard: CookieGuard::default(),
             pending_sessions: HashMap::new(),
             responder_session_acks: HashMap::new(),
@@ -976,19 +979,66 @@ impl KonoNode {
         Ok(())
     }
 
-    async fn handle_datagram(&mut self, bytes: &[u8], source: SocketAddr) -> Result<()> {
+    fn segmented_peer(&self, endpoint: SocketAddr) -> Option<&str> {
+        let peer = self.peers.get(&endpoint)?;
+        let session = self.sessions.get(&endpoint)?;
+        (self.confirmed_sessions.contains(&endpoint)
+            && session.peer_node_id() == peer.node_id
+            && peer.features.contains(datagram_segments::FEATURE))
+        .then_some(peer.node_id.as_str())
+    }
+
+    fn receive_envelope(
+        &mut self,
+        bytes: &[u8],
+        source: SocketAddr,
+    ) -> Result<Option<WireEnvelope>> {
         let envelope = WireEnvelope::decode(bytes)?;
         envelope.verify()?;
-
         if envelope.sender_node_id == self.node_id() {
-            return Ok(());
+            return Ok(None);
         }
 
+        let MessageBody::DatagramSegment(segment) = &envelope.body else {
+            self.replay_guard.check_and_record(&envelope)?;
+            return Ok(Some(envelope));
+        };
+        if bytes.len() > MAX_SEGMENT_DATAGRAM_BYTES
+            || self.segmented_peer(source) != Some(envelope.sender_node_id.as_str())
+        {
+            bail!("unexpected datagram segment");
+        }
         self.replay_guard.check_and_record(&envelope)?;
+        let Some(assembled) = self.datagram_reassembly.accept(
+            source,
+            &envelope.sender_node_id,
+            segment,
+            Instant::now(),
+        )?
+        else {
+            return Ok(None);
+        };
+        let original = WireEnvelope::decode(&assembled)?;
+        if original.sender_node_id != envelope.sender_node_id
+            || original.nonce != segment.datagram_id
+            || !matches!(original.body, MessageBody::Encrypted { .. })
+        {
+            bail!("invalid segmented envelope");
+        }
+        original.verify()?;
+        self.replay_guard.check_and_record(&original)?;
+        Ok(Some(original))
+    }
+
+    async fn handle_datagram(&mut self, bytes: &[u8], source: SocketAddr) -> Result<()> {
+        let Some(envelope) = self.receive_envelope(bytes, source)? else {
+            return Ok(());
+        };
         let sender_node_id = envelope.sender_node_id.clone();
         let body = envelope.body.clone();
 
         match body {
+            MessageBody::DatagramSegment(_) => bail!("unexpected nested datagram segment"),
             MessageBody::Hello { cookie, features } => {
                 if !self.discovery_identity_matches(source, &sender_node_id) {
                     debug!(
@@ -3662,6 +3712,7 @@ impl KonoNode {
     }
 
     fn forget_outer_session(&mut self, endpoint: SocketAddr) {
+        self.datagram_reassembly.remove_endpoint(endpoint);
         self.sessions.remove(&endpoint);
         self.confirmed_sessions.remove(&endpoint);
         let circuits: Vec<_> = self
@@ -6310,6 +6361,7 @@ impl KonoNode {
     }
 
     fn expire_stale_state(&mut self) {
+        self.datagram_reassembly.purge_expired(Instant::now());
         let max_age = self.hello_interval.saturating_mul(4);
         let before = self.peers.len();
         self.peers
@@ -6404,8 +6456,30 @@ impl KonoNode {
         let envelope = WireEnvelope::signed(&self.identity, random(), body)?;
         let bytes = envelope.encode()?;
         self.remember_filter_contact(target.ip(), Instant::now());
+        if bytes.len() > MAX_SEGMENT_DATAGRAM_BYTES
+            && matches!(envelope.body, MessageBody::Encrypted { .. })
+            && self.segmented_peer(target).is_some()
+        {
+            for segment in datagram_segments::split_datagram(envelope.nonce, &bytes)? {
+                let part = WireEnvelope::signed(
+                    &self.identity,
+                    random(),
+                    MessageBody::DatagramSegment(segment),
+                )?
+                .encode()?;
+                if part.len() > MAX_SEGMENT_DATAGRAM_BYTES {
+                    bail!("signed datagram segment exceeds UDP payload limit");
+                }
+                self.send_datagram(target, &part).await?;
+            }
+            return Ok(());
+        }
+        self.send_datagram(target, &bytes).await
+    }
+
+    async fn send_datagram(&self, target: SocketAddr, bytes: &[u8]) -> Result<()> {
         self.socket
-            .send_to(&bytes, target)
+            .send_to(bytes, target)
             .await
             .with_context(|| format!("failed to send KNP packet to {target}"))?;
         Ok(())
@@ -6440,6 +6514,7 @@ fn local_features() -> Vec<String> {
     vec![
         "knp/1".to_owned(),
         "signed-discovery".to_owned(),
+        datagram_segments::FEATURE.to_owned(),
         "replay-guard".to_owned(),
         "cookie-challenge".to_owned(),
         "x25519-hkdf-session".to_owned(),
@@ -7371,6 +7446,114 @@ mod tests {
         node.confirmed_sessions.insert(endpoint);
     }
 
+    #[test]
+    fn discovery_with_segment_feature_fits_ipv4_mtu() {
+        let identity = NodeIdentity::generate();
+        let cookie = CookieGuard::default()
+            .issue(&"127.0.0.1:65535".parse().unwrap())
+            .unwrap();
+        let bodies = [
+            MessageBody::Hello {
+                features: local_features(),
+                cookie: None,
+            },
+            MessageBody::Hello {
+                features: local_features(),
+                cookie: Some(cookie),
+            },
+            MessageBody::HelloAck {
+                features: local_features(),
+                observed_endpoint: "192.168.100.100:65535".into(),
+            },
+        ];
+        for body in bodies {
+            let envelope = WireEnvelope::signed(&identity, u64::MAX, body).unwrap();
+            let size = envelope.encode().unwrap().len();
+            assert!(
+                size <= 1472,
+                "IPv4 discovery needs {size} UDP payload bytes"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn segmented_envelopes_require_a_negotiated_session_and_verified_original() {
+        let mut node = KonoNode::bind(
+            NodeIdentity::generate(),
+            "127.0.0.1:0".parse().unwrap(),
+            vec![],
+            Duration::from_secs(2),
+        )
+        .await
+        .unwrap();
+        let peer = NodeIdentity::generate();
+        let source: SocketAddr = "127.0.0.1:47001".parse().unwrap();
+        let encrypted = MessageBody::Encrypted {
+            session_id: "test".into(),
+            sequence: 1,
+            ciphertext: "ab".repeat(900),
+        };
+        let original = WireEnvelope::signed(&peer, 10, encrypted.clone()).unwrap();
+        let packets = |inner: &WireEnvelope| {
+            datagram_segments::split_datagram(inner.nonce, &inner.encode().unwrap())
+                .unwrap()
+                .into_iter()
+                .map(|part| {
+                    WireEnvelope::signed(&peer, random(), MessageBody::DatagramSegment(part))
+                        .unwrap()
+                        .encode()
+                        .unwrap()
+                })
+                .collect::<Vec<_>>()
+        };
+        let parts = packets(&original);
+        establish_test_peer(&mut node, source, &peer);
+        assert!(node.receive_envelope(&parts[0], source).is_err());
+        node.peers
+            .get_mut(&source)
+            .unwrap()
+            .features
+            .insert(datagram_segments::FEATURE.into());
+        node.confirmed_sessions.remove(&source);
+        assert!(node.receive_envelope(&parts[0], source).is_err());
+        node.confirmed_sessions.insert(source);
+        assert!(node
+            .receive_envelope(&parts[0], "127.0.0.1:47002".parse().unwrap())
+            .is_err());
+        assert!(node.receive_envelope(&parts[0], source).unwrap().is_none());
+        assert!(node.receive_envelope(&parts[0], source).is_err());
+        let mut complete = None;
+        for part in &parts[1..] {
+            complete = node.receive_envelope(part, source).unwrap();
+        }
+        assert_eq!(
+            complete.unwrap().encode().unwrap(),
+            original.encode().unwrap()
+        );
+
+        let outsider = NodeIdentity::generate();
+        let wrong_sender = WireEnvelope::signed(&outsider, 11, encrypted.clone()).unwrap();
+        let control = WireEnvelope::signed(
+            &peer,
+            12,
+            MessageBody::Hello {
+                features: vec!["x".repeat(1800)],
+                cookie: None,
+            },
+        )
+        .unwrap();
+        let mut bad_signature = WireEnvelope::signed(&peer, 13, encrypted).unwrap();
+        bad_signature.signature = "00".repeat(64);
+        for invalid in [original, wrong_sender, control, bad_signature] {
+            let mut wrapped = packets(&invalid);
+            let last = wrapped.pop().unwrap();
+            for part in wrapped {
+                assert!(node.receive_envelope(&part, source).unwrap().is_none());
+            }
+            assert!(node.receive_envelope(&last, source).is_err());
+        }
+    }
+
     fn establish_test_relay(
         node: &mut KonoNode,
         endpoint: SocketAddr,
@@ -7437,6 +7620,138 @@ mod tests {
         assert!(node.send_relay_inner(live, 2, vec![1]).await.is_err());
         assert_eq!(node.relay_paths[&(live, 2)].next_send_sequence, 0);
         assert!(node.schedule_auto_relay_failover_if_needed(target, live, now));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn nested_relay_delivers_across_two_mtu_limited_links() {
+        async fn forward(
+            socket: UdpSocket,
+            leaf: SocketAddr,
+            relay: SocketAddr,
+            segments: Arc<AtomicUsize>,
+        ) -> Result<()> {
+            let mut buf = vec![0; MAX_PACKET_SIZE + 1];
+            loop {
+                let (len, from) = socket.recv_from(&mut buf).await?;
+                let to = if from == leaf {
+                    relay
+                } else if from == relay {
+                    leaf
+                } else {
+                    continue;
+                };
+                if len > 1472 {
+                    continue;
+                }
+                if matches!(
+                    WireEnvelope::decode(&buf[..len])?.body,
+                    MessageBody::DatagramSegment(_)
+                ) {
+                    segments.fetch_add(1, Ordering::Relaxed);
+                }
+                socket.send_to(&buf[..len], to).await?;
+            }
+        }
+        fn has_path(
+            diagnostics: &NetworkDiagnosticsHandle,
+            peer: &str,
+            method: PathMethod,
+            via: SocketAddr,
+        ) -> bool {
+            diagnostics
+                .snapshot()
+                .active_paths
+                .iter()
+                .any(|p| p.peer_node_id == peer && p.method == method && p.endpoint == via)
+        }
+        let bind: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        let link_a = UdpSocket::bind(bind).await.unwrap();
+        let link_b = UdpSocket::bind(bind).await.unwrap();
+        let (via_a, via_b) = (link_a.local_addr().unwrap(), link_b.local_addr().unwrap());
+        let interval = Duration::from_secs(2);
+        let mut relay = KonoNode::bind(NodeIdentity::generate(), bind, vec![], interval)
+            .await
+            .unwrap();
+        let mut a = KonoNode::bind(NodeIdentity::generate(), bind, vec![via_a], interval)
+            .await
+            .unwrap();
+        let mut b = KonoNode::bind(NodeIdentity::generate(), bind, vec![via_b], interval)
+            .await
+            .unwrap();
+        let (aid, bid) = (a.node_id(), b.node_id());
+        let (mut a_app, mut b_app) = (
+            a.configure_relay_app_handle(32).unwrap(),
+            b.configure_relay_app_handle(32).unwrap(),
+        );
+        let relay_diag = relay.configure_diagnostics_handle().unwrap();
+        let a_diag = a.configure_diagnostics_handle().unwrap();
+        let b_diag = b.configure_diagnostics_handle().unwrap();
+        let relay_addr = relay.local_addr().unwrap();
+        let (a_segments, b_segments) =
+            (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        let mut tasks = tokio::task::JoinSet::new();
+        tasks.spawn(forward(
+            link_a,
+            a.local_addr().unwrap(),
+            relay_addr,
+            a_segments.clone(),
+        ));
+        tasks.spawn(forward(
+            link_b,
+            b.local_addr().unwrap(),
+            relay_addr,
+            b_segments.clone(),
+        ));
+        tasks.spawn(relay.run());
+        tasks.spawn(b.run());
+        wait_for_mesh_condition(
+            Duration::from_secs(20),
+            || has_path(&relay_diag, &bid, PathMethod::Direct, via_b),
+            "relay's session to B",
+            String::new,
+        )
+        .await;
+        a.queue_relay(via_a, bid.clone());
+        tasks.spawn(a.run());
+        let both_relayed = || {
+            has_path(&a_diag, &bid, PathMethod::Relay, via_a)
+                && has_path(&b_diag, &aid, PathMethod::Relay, via_b)
+        };
+        wait_for_mesh_condition(
+            Duration::from_secs(30),
+            both_relayed,
+            "both relay E2E sessions",
+            String::new,
+        )
+        .await;
+        let before = (
+            a_segments.load(Ordering::Relaxed),
+            b_segments.load(Ordering::Relaxed),
+        );
+        let counters = RuntimeMeshCounters::default();
+        deliver_between_mesh_leaves(
+            &mut a_app,
+            &mut b_app,
+            &aid,
+            &bid,
+            &counters,
+            [&a_diag, &b_diag],
+            vec![0x12; 230],
+        )
+        .await;
+        deliver_between_mesh_leaves(
+            &mut b_app,
+            &mut a_app,
+            &bid,
+            &aid,
+            &counters,
+            [&b_diag, &a_diag],
+            vec![0x34; 230],
+        )
+        .await;
+        assert!(both_relayed());
+        assert!(a_segments.load(Ordering::Relaxed) > before.0);
+        assert!(b_segments.load(Ordering::Relaxed) > before.1);
     }
 
     #[tokio::test]

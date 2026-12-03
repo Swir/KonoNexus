@@ -1,7 +1,10 @@
 # Stable release readiness
 
-The 0.1.0-alpha.34 candidate protects signed reports and pairs when an operator
-accidentally selects an input file as the output.
+The 0.1.0-alpha.35 candidate splits large encrypted records between compatible
+neighbors after session confirmation. In alpha.34 a 230-byte application
+message exhausted its retries when a controlled link dropped UDP payloads
+above 1,472 bytes. On the same link, 16-byte and 128-byte messages arrived in
+both directions. The Windows packaging test now enforces this size limit.
 It remains a prerelease until the existing physical network acceptance
 matrix has been completed and reviewed. A passing local suite or build does not
 establish that two unrelated NATs can communicate.
@@ -21,7 +24,7 @@ concurrent pair and matrix writes. Two processes running the packaged SDK host
 exchange data and delivery receipts on loopback. The checks restart one host and
 temporarily drop UDP traffic to test recovery. To repeat these checks for an existing tester,
 run **Verify published Windows tester** in GitHub Actions and enter its package
-version, for example `0.1.0-alpha.34`.
+version, for example `0.1.0-alpha.35`.
 
 Regression coverage includes concurrent identity initialization, preservation of
 invalid existing keys, concurrent routing-cache replacement, invalid timer
