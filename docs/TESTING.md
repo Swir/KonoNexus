@@ -1,4 +1,4 @@
-# KonoNexus Alpha.33 External Test Procedure
+# KonoNexus Alpha.34 External Test Procedure
 
 Status: controlled testing candidate.
 
@@ -190,6 +190,8 @@ powershell.exe -ExecutionPolicy Bypass -File .\Verify-KonoNexusEvidence.ps1 -Pai
 ```
 
 The pair verifier rejects reports produced by different tester builds. The manifest rejects mixed tester builds, duplicate scenarios, modified bundles and any endpoint report reused under another scenario. The helper checks the packaged build identity before writing a pair or matrix and immediately verifies the resulting file. A build mismatch leaves an existing output file intact. Relative output paths use the current PowerShell directory.
+
+Choose a separate output file for each pair or matrix. The verifier rejects an output that refers to one of the input files, even through a different path. You can update an existing output when all inputs are distinct from it.
 
 The probe prints `TESTER_BUILD` for every verified report, pair and non-empty matrix so the evidence can be matched to the qualified GitHub commit. It also prints `MISSING_SCENARIOS`, `INELIGIBLE_SCENARIOS` and `MANUAL_REVIEW_READY`. Readiness becomes `1` only when all seven scenarios contain separate eligible report pairs. This means the set is ready for human inspection of the physical hosts, carriers, router/NAT setup and captures; it is not an automatic claim that the roadmap gate is closed.
 

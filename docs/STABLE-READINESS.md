@@ -1,7 +1,7 @@
 # Stable release readiness
 
-The 0.1.0-alpha.33 candidate checks the tester build before replacing an evidence
-file and respects the operator's current PowerShell directory for relative paths.
+The 0.1.0-alpha.34 candidate protects signed reports and pairs when an operator
+accidentally selects an input file as the output.
 It remains a prerelease until the existing physical network acceptance
 matrix has been completed and reviewed. A passing local suite or build does not
 establish that two unrelated NATs can communicate.
@@ -17,9 +17,11 @@ transport tests. Require all applicable checks for the exact candidate commit.
 After a Windows tester is published, a fresh Windows runner downloads the release
 ZIP, checks its SHA-256 hashes and matches its build identity to the release tag.
 It runs the packaged probe against signed synthetic loopback reports and tests
-concurrent pair and matrix writes. To repeat this check for an existing tester,
+concurrent pair and matrix writes. Two processes running the packaged SDK host
+exchange data and delivery receipts on loopback. The checks restart one host and
+temporarily drop UDP traffic to test recovery. To repeat these checks for an existing tester,
 run **Verify published Windows tester** in GitHub Actions and enter its package
-version, for example `0.1.0-alpha.33`.
+version, for example `0.1.0-alpha.34`.
 
 Regression coverage includes concurrent identity initialization, preservation of
 invalid existing keys, concurrent routing-cache replacement, invalid timer

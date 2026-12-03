@@ -194,6 +194,7 @@ async fn run() -> Result<()> {
             args.expected_tester_build.as_deref(),
             matrix_tester_build(&manifest),
         )?;
+        ensure_separate_output(output, &args.matrix_pair)?;
         manifest.write_atomic(output)?;
         println!("MATRIX_CREATED={}", output.display());
         println!("BUNDLE_COUNT={}", manifest.bundles.len());
@@ -231,6 +232,7 @@ async fn run() -> Result<()> {
             args.expected_tester_build.as_deref(),
             &bundle.report_a.evidence.tester_version,
         )?;
+        ensure_separate_output(output, &args.pair_report)?;
         bundle.write_atomic(output)?;
         println!("PAIR_CREATED={}", output.display());
         println!(
@@ -395,6 +397,54 @@ async fn run() -> Result<()> {
     }
 
     transport.shutdown().await;
+    Ok(())
+}
+
+// Unix metadata works for distinct write-only outputs as well as hard links.
+#[cfg(unix)]
+fn file_identity(path: &Path) -> io::Result<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    let metadata = std::fs::metadata(path)?;
+    Ok((metadata.dev(), metadata.ino()))
+}
+
+#[cfg(windows)]
+fn file_identity(path: &Path) -> io::Result<same_file::Handle> {
+    use std::os::windows::fs::OpenOptionsExt;
+    // Query identity without requesting read access to the file's contents.
+    let file = std::fs::OpenOptions::new().access_mode(0).open(path)?;
+    same_file::Handle::from_file(file)
+}
+
+#[cfg(not(any(unix, windows)))]
+fn file_identity(path: &Path) -> io::Result<PathBuf> {
+    path.canonicalize()
+}
+
+fn ensure_separate_output(output: &Path, inputs: &[PathBuf]) -> Result<()> {
+    // The atomic writer creates parents. Do that first so a new directory
+    // followed by `..` cannot turn an apparently missing output into an input.
+    if let Some(parent) = output.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("failed to create {}", parent.display()))?;
+    }
+    let destination = match file_identity(output) {
+        Ok(id) => id,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => {
+            return Err(err).with_context(|| format!("failed to inspect {}", output.display()))
+        }
+    };
+    for input in inputs {
+        let source = file_identity(input)
+            .with_context(|| format!("failed to inspect {}", input.display()))?;
+        anyhow::ensure!(
+            destination != source,
+            "output {} would replace input {}",
+            output.display(),
+            input.display()
+        );
+    }
     Ok(())
 }
 
