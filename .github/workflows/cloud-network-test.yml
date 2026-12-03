@@ -18,6 +18,7 @@ permissions:
   contents: read
 
 env:
+  CLOUD_SOURCE_COMMIT: 14b639c5551791708839500564e557da7b55a4d1
   RELEASE_COMMIT: 6e0881a0c8a1e995310ce7754f0fb36a74143156
   RELEASE_TAG: v0.1.0-alpha.35-tester
 
@@ -32,13 +33,13 @@ jobs:
           persist-credentials: false
       - uses: actions/checkout@v4
         with:
-          ref: ${{ env.RELEASE_COMMIT }}
+          ref: ${{ env.CLOUD_SOURCE_COMMIT }}
           path: release-source
           persist-credentials: false
-      - name: Build the release source
+      - name: Build the pinned candidate source
         working-directory: release-source
         run: |
-          test "$(git rev-parse HEAD)" = "$RELEASE_COMMIT"
+          test "$(git rev-parse HEAD)" = "$CLOUD_SOURCE_COMMIT"
           cargo build --locked --no-default-features --bin kononexus_sdk_host
       - name: Exchange messages across a Linux NAT router
         shell: bash
@@ -147,7 +148,7 @@ jobs:
           if (($report | ConvertFrom-Json).status -notin @('PASS','INCONCLUSIVE')) { throw 'External trial failed' }
 
   build-cloud-peer:
-    name: Build the alpha.35 UDP diagnostic
+    name: Build the alpha.36 UDP diagnostic
     if: inputs.cloud_pair || inputs.client_node_id != '' || contains(github.event.head_commit.message, 'KonoNexus-Test-Peer') || contains(github.event.head_commit.message, 'KonoNexus-Cloud-Pair')
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -157,15 +158,16 @@ jobs:
           persist-credentials: false
       - uses: actions/checkout@v4
         with:
-          ref: ${{ env.RELEASE_COMMIT }}
+          ref: ${{ env.CLOUD_SOURCE_COMMIT }}
           path: release-source
           persist-credentials: false
       - name: Build the mapped-socket test against the candidate
         working-directory: release-source
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD)" = "$RELEASE_COMMIT"
-          echo "Cloud peer source commit: $RELEASE_COMMIT" >> "$GITHUB_STEP_SUMMARY"
+          test "$(git rev-parse HEAD)" = "$CLOUD_SOURCE_COMMIT"
+          cargo metadata --locked --no-deps --format-version 1 | jq -e 'any(.packages[]; .name == "kononexus" and .version == "0.1.0-alpha.36")' >/dev/null
+          echo "Cloud peer source commit: $CLOUD_SOURCE_COMMIT" >> "$GITHUB_STEP_SUMMARY"
           install -D ../.github/scripts/cloud-mapped-peer.rs .github/scripts/cloud-mapped-peer.rs
           cat >> src/node.rs <<'RUST'
 
