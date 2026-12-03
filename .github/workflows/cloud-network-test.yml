@@ -20,6 +20,7 @@ permissions:
 env:
   RELEASE_COMMIT: 430d2e443401314450e2ac5f46fa8368e674f236
   RELEASE_TAG: v0.1.0-alpha.34-tester
+  PEER_COMMIT: 0b74ca69b9793fa69b12917ab771eec1e9937086
 
 jobs:
   routed-nat:
@@ -141,7 +142,7 @@ jobs:
           if (($report | ConvertFrom-Json).status -notin @('PASS','INCONCLUSIVE')) { throw 'External trial failed' }
 
   build-cloud-peer:
-    name: Build the Ubuntu UDP diagnostic
+    name: Build the alpha.35 UDP diagnostic
     if: inputs.cloud_pair || inputs.client_node_id != '' || contains(github.event.head_commit.message, 'KonoNexus-Test-Peer') || contains(github.event.head_commit.message, 'KonoNexus-Cloud-Pair')
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -151,14 +152,15 @@ jobs:
           persist-credentials: false
       - uses: actions/checkout@v4
         with:
-          ref: ${{ env.RELEASE_COMMIT }}
+          ref: ${{ env.PEER_COMMIT }}
           path: release-source
           persist-credentials: false
-      - name: Build the mapped-socket test against the release
+      - name: Build the mapped-socket test against the candidate
         working-directory: release-source
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD)" = "$RELEASE_COMMIT"
+          test "$(git rev-parse HEAD)" = "$PEER_COMMIT"
+          echo "Cloud peer source commit: $PEER_COMMIT" >> "$GITHUB_STEP_SUMMARY"
           install -D ../.github/scripts/cloud-mapped-peer.rs .github/scripts/cloud-mapped-peer.rs
           cat >> src/node.rs <<'RUST'
 
