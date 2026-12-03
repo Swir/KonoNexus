@@ -1138,10 +1138,10 @@ impl KonoNode {
                 handshake_id,
                 ephemeral_public_key,
             } => {
-                if !self
+                if self
                     .peers
                     .get(&source)
-                    .is_some_and(|p| p.node_id == sender_node_id)
+                    .is_none_or(|peer| peer.node_id != sender_node_id)
                 {
                     debug!(%source, "ignoring session init from unadmitted identity");
                     return Ok(());
@@ -1580,6 +1580,7 @@ impl KonoNode {
         self.responder_rekey_acks
             .retain(|(endpoint, _), _| *endpoint != source);
         self.last_rekey.insert(source, now);
+        info!(peer = %sender, "authenticated direct session replacement");
         Ok(Some(payload))
     }
 
