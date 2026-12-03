@@ -1,6 +1,6 @@
 [package]
 name = "kononexus"
-version = "0.1.0-alpha.35"
+version = "0.1.0-alpha.36"
 default-run = "kononexus"
 edition = "2021"
 license = "MIT"
@@ -57,3 +57,7 @@ winresource = { version = "0.1", optional = true }
 lto = "thin"
 codegen-units = 1
 strip = true
+
+# The live mesh test runs 32 nodes with real session keys and deadlines.
+[profile.test.package.curve25519-dalek]
+opt-level = 2

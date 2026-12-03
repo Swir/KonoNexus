@@ -4,6 +4,11 @@ Development log for KonoNexus.
 
 ## Unreleased
 
+## 0.1.0-alpha.36 — session continuity
+
+- Keep an established neighbor session usable while the peer negotiates a replacement. A frame authenticated with the new keys confirms the switch.
+- Exercise simultaneous connection establishment and restart with a persistent node identity. The 32-node stress test uses optimized curve arithmetic with its existing time and peer-count requirements.
+
 ## 0.1.0-alpha.35 — delivery across UDP size limits
 
 - Neighbors that advertise `datagram_segments_v1` can carry a large encrypted KNP record in signed UDP datagrams of up to 1,232 bytes after session confirmation. Each receiver also verifies the reassembled record. Connections to earlier testers use their existing format.
