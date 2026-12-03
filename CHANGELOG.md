@@ -4,6 +4,11 @@ Development log for KonoNexus.
 
 ## Unreleased
 
+## 0.1.0-alpha.34 — preserve source evidence
+
+- Reject a pair or matrix output that points to one of its own input files, including through a filesystem alias.
+- Exercise the SDK host from the published Windows ZIP. The test checks bidirectional delivery, reconnection after restart and delivery after a brief interruption on local UDP sockets.
+
 ## 0.1.0-alpha.33 — Windows evidence verification
 
 - Resolve relative pair and matrix output paths against the operator's current PowerShell directory.

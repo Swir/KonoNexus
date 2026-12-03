@@ -13,6 +13,7 @@ on:
       - "tests/**"
       - "scripts/Verify-KonoNexusEvidence.ps1"
       - ".github/scripts/test-packaged-wrapper.ps1"
+      - ".github/scripts/test-packaged-transport.cjs"
       - ".github/fixtures/loopback-*.json"
       - ".github/workflows/windows-probe-release.yml"
   pull_request:
@@ -26,6 +27,7 @@ on:
       - "tests/**"
       - "scripts/Verify-KonoNexusEvidence.ps1"
       - ".github/scripts/test-packaged-wrapper.ps1"
+      - ".github/scripts/test-packaged-transport.cjs"
       - ".github/fixtures/loopback-*.json"
       - ".github/workflows/windows-probe-release.yml"
   workflow_dispatch:
@@ -207,6 +209,13 @@ jobs:
       - name: Test the packaged evidence wrapper in Windows PowerShell
         shell: powershell
         run: .\.github\scripts\test-packaged-wrapper.ps1 -Package .\dist -ScratchDir (Join-Path $env:RUNNER_TEMP 'wrapper regression')
+
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+
+      - name: Test the candidate SDK host before publication
+        run: node .github/scripts/test-packaged-transport.cjs dist/kononexus_sdk_host.exe
 
       - name: Upload workflow artifact
         uses: actions/upload-artifact@v4

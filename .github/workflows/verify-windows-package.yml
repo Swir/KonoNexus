@@ -19,6 +19,7 @@ on:
     paths:
       - ".github/workflows/verify-windows-package.yml"
       - ".github/scripts/test-packaged-probe.cjs"
+      - ".github/scripts/test-packaged-transport.cjs"
       - ".github/fixtures/loopback-*.json"
 
 permissions:
@@ -26,7 +27,7 @@ permissions:
 
 jobs:
   verify:
-    name: Run probe from GitHub Releases
+    name: Verify transport and evidence from the release ZIP
     runs-on: windows-latest
     timeout-minutes: 10
     steps:
@@ -75,6 +76,11 @@ jobs:
           Write-Host "Verified $tag at $commit (ZIP SHA-256 $hash)"
           "version=$version" >> $env:GITHUB_OUTPUT
           "probe=$(Join-Path $package 'kononexus_probe.exe')" >> $env:GITHUB_OUTPUT
+          "sdk_host=$(Join-Path $package 'kononexus_sdk_host.exe')" >> $env:GITHUB_OUTPUT
+
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24'
 
       - name: Run version, signature and concurrent publication checks
         shell: pwsh
@@ -82,3 +88,9 @@ jobs:
           PROBE: ${{ steps.package.outputs.probe }}
           VERSION: ${{ steps.package.outputs.version }}
         run: node .github/scripts/test-packaged-probe.cjs $env:PROBE $env:VERSION
+
+      - name: Test two SDK hosts on loopback, including restart and interrupted delivery
+        shell: pwsh
+        env:
+          SDK_HOST: ${{ steps.package.outputs.sdk_host }}
+        run: node .github/scripts/test-packaged-transport.cjs $env:SDK_HOST
