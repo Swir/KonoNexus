@@ -7622,6 +7622,138 @@ mod tests {
         assert!(node.schedule_auto_relay_failover_if_needed(target, live, now));
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn nested_relay_delivers_across_two_mtu_limited_links() {
+        async fn forward(
+            socket: UdpSocket,
+            leaf: SocketAddr,
+            relay: SocketAddr,
+            segments: Arc<AtomicUsize>,
+        ) -> Result<()> {
+            let mut buf = vec![0; MAX_PACKET_SIZE + 1];
+            loop {
+                let (len, from) = socket.recv_from(&mut buf).await?;
+                let to = if from == leaf {
+                    relay
+                } else if from == relay {
+                    leaf
+                } else {
+                    continue;
+                };
+                if len > 1472 {
+                    continue;
+                }
+                if matches!(
+                    WireEnvelope::decode(&buf[..len])?.body,
+                    MessageBody::DatagramSegment(_)
+                ) {
+                    segments.fetch_add(1, Ordering::Relaxed);
+                }
+                socket.send_to(&buf[..len], to).await?;
+            }
+        }
+        fn has_path(
+            diagnostics: &NetworkDiagnosticsHandle,
+            peer: &str,
+            method: PathMethod,
+            via: SocketAddr,
+        ) -> bool {
+            diagnostics
+                .snapshot()
+                .active_paths
+                .iter()
+                .any(|p| p.peer_node_id == peer && p.method == method && p.endpoint == via)
+        }
+        let bind: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        let link_a = UdpSocket::bind(bind).await.unwrap();
+        let link_b = UdpSocket::bind(bind).await.unwrap();
+        let (via_a, via_b) = (link_a.local_addr().unwrap(), link_b.local_addr().unwrap());
+        let interval = Duration::from_secs(2);
+        let mut relay = KonoNode::bind(NodeIdentity::generate(), bind, vec![], interval)
+            .await
+            .unwrap();
+        let mut a = KonoNode::bind(NodeIdentity::generate(), bind, vec![via_a], interval)
+            .await
+            .unwrap();
+        let mut b = KonoNode::bind(NodeIdentity::generate(), bind, vec![via_b], interval)
+            .await
+            .unwrap();
+        let (aid, bid) = (a.node_id(), b.node_id());
+        let (mut a_app, mut b_app) = (
+            a.configure_relay_app_handle(32).unwrap(),
+            b.configure_relay_app_handle(32).unwrap(),
+        );
+        let relay_diag = relay.configure_diagnostics_handle().unwrap();
+        let a_diag = a.configure_diagnostics_handle().unwrap();
+        let b_diag = b.configure_diagnostics_handle().unwrap();
+        let relay_addr = relay.local_addr().unwrap();
+        let (a_segments, b_segments) =
+            (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        let mut tasks = tokio::task::JoinSet::new();
+        tasks.spawn(forward(
+            link_a,
+            a.local_addr().unwrap(),
+            relay_addr,
+            a_segments.clone(),
+        ));
+        tasks.spawn(forward(
+            link_b,
+            b.local_addr().unwrap(),
+            relay_addr,
+            b_segments.clone(),
+        ));
+        tasks.spawn(relay.run());
+        tasks.spawn(b.run());
+        wait_for_mesh_condition(
+            Duration::from_secs(20),
+            || has_path(&relay_diag, &bid, PathMethod::Direct, via_b),
+            "relay's session to B",
+            String::new,
+        )
+        .await;
+        a.queue_relay(via_a, bid.clone());
+        tasks.spawn(a.run());
+        let both_relayed = || {
+            has_path(&a_diag, &bid, PathMethod::Relay, via_a)
+                && has_path(&b_diag, &aid, PathMethod::Relay, via_b)
+        };
+        wait_for_mesh_condition(
+            Duration::from_secs(30),
+            both_relayed,
+            "both relay E2E sessions",
+            String::new,
+        )
+        .await;
+        let before = (
+            a_segments.load(Ordering::Relaxed),
+            b_segments.load(Ordering::Relaxed),
+        );
+        let counters = RuntimeMeshCounters::default();
+        deliver_between_mesh_leaves(
+            &mut a_app,
+            &mut b_app,
+            &aid,
+            &bid,
+            &counters,
+            [&a_diag, &b_diag],
+            vec![0x12; 230],
+        )
+        .await;
+        deliver_between_mesh_leaves(
+            &mut b_app,
+            &mut a_app,
+            &bid,
+            &aid,
+            &counters,
+            [&b_diag, &a_diag],
+            vec![0x34; 230],
+        )
+        .await;
+        assert!(both_relayed());
+        assert!(a_segments.load(Ordering::Relaxed) > before.0);
+        assert!(b_segments.load(Ordering::Relaxed) > before.1);
+    }
+
     #[tokio::test]
     async fn relay_loss_migrates_to_authenticated_sibling_without_redial() {
         let mut node = KonoNode::bind(
