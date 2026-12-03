@@ -334,6 +334,14 @@ async fn run(output: &Path, participant: Participant) -> Result<Value> {
     )
     .await
     .map_err(|_| Fail("udp-bind-failed"))?;
+    if matches!(participant, Participant::Pair(_)) {
+        let port = node
+            .local_addr()
+            .map_err(|_| Fail("local-socket-error"))?
+            .port();
+        atomic_json(output, "local-socket.json", &json!({"udp_port": port}))
+            .map_err(|_| Fail("local-socket-write-error"))?;
+    }
     let mapped = discover(&node.socket)
         .await
         .ok_or(Inconclusive("stun-mapping-unavailable"))?;
