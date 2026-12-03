@@ -1,6 +1,6 @@
 [package]
 name = "kononexus"
-version = "0.1.0-alpha.34"
+version = "0.1.0-alpha.35"
 default-run = "kononexus"
 edition = "2021"
 license = "MIT"

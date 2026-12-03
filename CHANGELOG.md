@@ -4,6 +4,11 @@ Development log for KonoNexus.
 
 ## Unreleased
 
+## 0.1.0-alpha.35 — delivery across UDP size limits
+
+- Neighbors that advertise `datagram_segments_v1` can carry a large encrypted KNP record in signed UDP datagrams of up to 1,232 bytes after session confirmation. Each receiver also verifies the reassembled record. Connections to earlier testers use their existing format.
+- The Windows packaging test drops UDP payloads above 1,472 bytes and checks bidirectional delivery, recovery from packet loss and reconnection after restart.
+
 ## 0.1.0-alpha.34 — preserve source evidence
 
 - Reject a pair or matrix output that points to one of its own input files, including through a filesystem alias.

@@ -1,6 +1,7 @@
 pub mod android;
 mod atomic_file;
 mod candidate_group;
+mod datagram_segments;
 pub mod dht;
 pub mod identity;
 pub mod invite;

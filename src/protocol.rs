@@ -8,6 +8,14 @@ pub const KNP_VERSION: u16 = 1;
 pub const MAX_PACKET_SIZE: usize = 16 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DatagramSegment {
+    pub datagram_id: u64,
+    pub index: u8,
+    pub total_len: u16,
+    pub data_base64: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "type", content = "data", rename_all = "snake_case")]
 pub enum MessageBody {
     Hello {
@@ -34,6 +42,7 @@ pub enum MessageBody {
         sequence: u64,
         ciphertext: String,
     },
+    DatagramSegment(DatagramSegment),
     PunchProbe {
         punch_token: u64,
     },
