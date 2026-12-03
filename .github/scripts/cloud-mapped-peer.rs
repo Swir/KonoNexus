@@ -1,6 +1,8 @@
 // GitHub diagnostic for the selected release source. Included only in an isolated test build.
 use super::{KonoNode, RelayAppHandle};
-use crate::{NodeIdentity, RelayAppEvent};
+use crate::{
+    NetworkDiagnosticsHandle, NodeIdentity, PathMethod, RelayAppEvent, RelayAppFailureReason,
+};
 use rand::random;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -143,12 +145,26 @@ fn now_ms() -> Result<u64> {
 }
 
 // A receipt and the peer's next message may arrive in either order.
+#[derive(Default, serde::Serialize)]
+struct Progress {
+    phase: &'static str,
+    request_received: bool,
+    reply_received: bool,
+    finish_received: bool,
+    last_send_confirmed: bool,
+    send_failure: Option<&'static str>,
+}
+
 async fn send_confirmed(
     app: &mut RelayAppHandle,
     peer: &str,
     data: String,
     expect: Option<String>,
+    phase: &'static str,
+    progress: &mut Progress,
 ) -> Result<()> {
+    progress.phase = phase;
+    progress.last_send_confirmed = false;
     let id = app
         .send(peer.to_owned(), data.into_bytes())
         .await
@@ -161,16 +177,27 @@ async fn send_confirmed(
             .ok_or(Fail("runtime-channel-closed"))?
         {
             RelayAppEvent::Delivered(r) if r.peer_node_id == peer && r.message_id == id => {
-                delivered = true
+                delivered = true;
+                progress.last_send_confirmed = true;
             }
             RelayAppEvent::Failed(f) if f.peer_node_id == peer && f.message_id == id => {
-                return Err(Inconclusive("udp-delivery-unconfirmed"))
+                progress.send_failure = Some(match f.reason {
+                    RelayAppFailureReason::RetriesExhausted => "retries-exhausted",
+                    RelayAppFailureReason::Expired => "expired",
+                });
+                return Err(Inconclusive("udp-delivery-unconfirmed"));
             }
             RelayAppEvent::Message(m) if m.peer_node_id == peer => {
                 if expect.as_deref().map(str::as_bytes) != Some(m.data.as_slice()) {
                     return Err(Fail("wrong-message-bytes"));
                 }
                 received = true;
+                if phase == "send-request" {
+                    progress.reply_received = true;
+                }
+                if phase == "send-reply" {
+                    progress.finish_received = true;
+                }
             }
             _ => {}
         }
@@ -184,10 +211,21 @@ async fn exchange(
     schema: &str,
     marker: &str,
     initiator: bool,
+    small: bool,
+    progress: &mut Progress,
 ) -> Result<String> {
-    let prefix = format!("{schema}|{marker}|request|");
+    let prefix = if small {
+        "Q".to_owned()
+    } else {
+        format!("{schema}|{marker}|request|")
+    };
+    progress.phase = "wait-request";
     let challenge = if initiator {
-        hex::encode(random::<[u8; 32]>())
+        if small {
+            hex::encode(random::<[u8; 7]>())
+        } else {
+            hex::encode(random::<[u8; 32]>())
+        }
     } else {
         let initial = loop {
             let message = app.recv().await.ok_or(Fail("runtime-channel-closed"))?;
@@ -195,20 +233,43 @@ async fn exchange(
                 break message.data;
             }
         };
-        std::str::from_utf8(&initial)
+        let decoded = std::str::from_utf8(&initial)
             .ok()
             .and_then(|data| data.strip_prefix(&prefix))
-            .filter(|s| lower_hex(s, 64))
-            .ok_or(Fail("wrong-challenge-bytes"))?
-            .to_owned()
+            .filter(|s| lower_hex(s, if small { 14 } else { 64 }))
+            .ok_or(Fail("wrong-challenge-bytes"))?;
+        progress.request_received = true;
+        decoded.to_owned()
     };
-    let reply = format!("{schema}|{marker}|reply|{challenge}");
-    let finish = format!("{schema}|{marker}|finish|{challenge}");
-    if initiator {
-        send_confirmed(app, peer, format!("{prefix}{challenge}"), Some(reply)).await?;
-        send_confirmed(app, peer, finish, None).await?;
+    let (reply, finish) = if small {
+        (format!("R{challenge}"), format!("F{challenge}"))
     } else {
-        send_confirmed(app, peer, reply, Some(finish)).await?;
+        (
+            format!("{schema}|{marker}|reply|{challenge}"),
+            format!("{schema}|{marker}|finish|{challenge}"),
+        )
+    };
+    // The extra 15-byte ready message keeps a reordered receipt from mixing the two trials.
+    let ready = small.then(|| format!("G{challenge}"));
+    if initiator {
+        send_confirmed(
+            app,
+            peer,
+            format!("{prefix}{challenge}"),
+            Some(reply),
+            "send-request",
+            progress,
+        )
+        .await?;
+        send_confirmed(app, peer, finish, ready, "send-finish", progress).await?;
+    } else {
+        send_confirmed(app, peer, reply, Some(finish), "send-reply", progress).await?;
+        if let Some(ready) = ready {
+            progress.phase = "release-next-trial";
+            app.send(peer.to_owned(), ready.into_bytes())
+                .await
+                .map_err(|_| Fail("sdk-send-rejected"))?;
+        }
     }
     Ok(hex::encode(Sha256::digest(format!("{marker}/{challenge}"))))
 }
@@ -263,6 +324,7 @@ async fn remote_manifest(output: &Path) -> Result<PairReady> {
 
 async fn pair_exchange(
     app: &mut RelayAppHandle,
+    diagnostics: &NetworkDiagnosticsHandle,
     output: &Path,
     local: &PairReady,
     deadline: Instant,
@@ -298,22 +360,106 @@ async fn pair_exchange(
         (&remote, local)
     };
     let marker = format!("{}/{}", a.marker, b.marker);
-    timeout_at(end, async {
-        let endpoint = SocketAddrV4::new(remote.ipv4, remote.udp_port);
-        app.connect(remote.node_id.clone(), vec![SocketAddr::V4(endpoint)])
-            .await
-            .map_err(|_| Fail("sdk-connect-rejected"))?;
-        exchange(
-            app,
-            &remote.node_id,
-            PAIR_SCHEMA,
-            &marker,
-            local.role == Role::A,
+    measured_pair(
+        app,
+        diagnostics,
+        output,
+        &remote.node_id,
+        SocketAddrV4::new(remote.ipv4, remote.udp_port).into(),
+        &marker,
+        local.role == Role::A,
+        end,
+    )
+    .await
+}
+
+async fn measured_pair(
+    app: &mut RelayAppHandle,
+    diagnostics: &NetworkDiagnosticsHandle,
+    output: &Path,
+    peer: &str,
+    endpoint: SocketAddr,
+    marker: &str,
+    initiator: bool,
+    deadline: Instant,
+) -> Result<String> {
+    let started = Instant::now();
+    let path_deadline = deadline.min(started + Duration::from_secs(40));
+    timeout_at(path_deadline, app.connect(peer.to_owned(), vec![endpoint]))
+        .await
+        .map_err(|_| Inconclusive("exchange-timeout"))?
+        .map_err(|_| Fail("sdk-connect-rejected"))?;
+    let path = loop {
+        if let Some(path) = diagnostics.snapshot().active_paths.into_iter().find(|p| {
+            p.peer_node_id == peer && matches!(p.method, PathMethod::Direct | PathMethod::HolePunch)
+        }) {
+            break Some(path);
+        }
+        if Instant::now() >= path_deadline {
+            break None;
+        }
+        sleep_until(path_deadline.min(Instant::now() + Duration::from_millis(250))).await;
+    };
+    let mut summary =
+        json!({"ready": path.is_some(), "elapsed_ms": started.elapsed().as_millis() as u64});
+    if let Some(ref p) = path {
+        summary["method"] = json!(if p.method == PathMethod::Direct {
+            "direct"
+        } else {
+            "hole-punch"
+        });
+        summary["ip_matches"] = json!(p.endpoint.ip() == endpoint.ip());
+        summary["port_matches"] = json!(p.endpoint.port() == endpoint.port());
+    }
+    atomic_json(output, "path-stage.json", &summary).map_err(|_| Fail("stage-write-error"))?;
+    if path.is_none() {
+        return Err(Inconclusive("peer-path-not-ready"));
+    }
+    for small in [true, false] {
+        let end = if small {
+            deadline.min(Instant::now() + Duration::from_secs(60))
+        } else {
+            deadline
+        };
+        let mut progress = Progress::default();
+        let started = Instant::now();
+        let result = timeout_at(
+            end,
+            exchange(
+                app,
+                peer,
+                PAIR_SCHEMA,
+                marker,
+                initiator,
+                small,
+                &mut progress,
+            ),
         )
         .await
-    })
-    .await
-    .map_err(|_| Inconclusive("exchange-timeout"))?
+        .unwrap_or(Err(Inconclusive("exchange-timeout")));
+        let mut summary = match &result {
+            Ok(digest) => json!({"status": "PASS", "exchange_sha256": digest}),
+            Err(Inconclusive(reason)) => json!({"status": "INCONCLUSIVE", "reason": reason}),
+            Err(Fail(reason)) => json!({"status": "FAIL", "reason": reason}),
+        };
+        summary["progress"] = json!(progress);
+        summary["elapsed_ms"] = json!(started.elapsed().as_millis() as u64);
+        atomic_json(
+            output,
+            if small {
+                "small-stage.json"
+            } else {
+                "large-stage.json"
+            },
+            &summary,
+        )
+        .map_err(|_| Fail("stage-write-error"))?;
+        if !small {
+            return result;
+        }
+        result?;
+    }
+    unreachable!()
 }
 
 enum Participant {
@@ -348,6 +494,9 @@ async fn run(output: &Path, participant: Participant) -> Result<Value> {
     let mut app = node
         .configure_relay_app_handle(64)
         .map_err(|_| Fail("runtime-setup-failed"))?;
+    let diagnostics = node
+        .configure_diagnostics_handle()
+        .map_err(|_| Fail("runtime-setup-failed"))?;
     let marker = hex::encode(random::<[u8; 32]>());
     let issued = now_ms()?;
     let expires = issued + LIFETIME.as_millis() as u64;
@@ -365,9 +514,20 @@ async fn run(output: &Path, participant: Participant) -> Result<Value> {
                     "expires_at_ms": expires, "ipv4": mapped.ip(), "udp_port": mapped.port(),
                     "marker": marker, "server_node_id": node_id, "client_node_id": peer,
                 }))?;
-                timeout_at(deadline, exchange(&mut app, &peer, SCHEMA, &marker, false))
-                    .await
-                    .map_err(|_| Inconclusive("exchange-timeout"))??
+                timeout_at(
+                    deadline,
+                    exchange(
+                        &mut app,
+                        &peer,
+                        SCHEMA,
+                        &marker,
+                        false,
+                        false,
+                        &mut Progress::default(),
+                    ),
+                )
+                .await
+                .map_err(|_| Inconclusive("exchange-timeout"))??
             }
             Participant::Pair(role) => {
                 let local = PairReady {
@@ -383,7 +543,7 @@ async fn run(output: &Path, participant: Participant) -> Result<Value> {
                     expires_at_ms: expires,
                 };
                 publish(json!(local))?;
-                pair_exchange(&mut app, output, &local, deadline).await?
+                pair_exchange(&mut app, &diagnostics, output, &local, deadline).await?
             }
         };
         // Allow retransmission if the client's final receipt was lost.

@@ -302,6 +302,8 @@ jobs:
     outputs:
       a: ${{ steps.result.outputs.a }}
       b: ${{ steps.result.outputs.b }}
+      small_a: ${{ steps.result.outputs.small_a }}
+      small_b: ${{ steps.result.outputs.small_b }}
     steps:
       - *download-peer
       - *start-peer
@@ -386,12 +388,30 @@ jobs:
             [[ ! -f "$KN_OUTPUT/result.json" ]] || break
             sleep 1
           done
+          for stage in path small large; do
+            file="$KN_OUTPUT/$stage-stage.json"
+            if [[ -f "$file" ]]; then
+              if [[ "$stage" == path ]]; then
+                summary=$(jq -c '{ready,elapsed_ms,method,ip_matches,port_matches}' "$file")
+              else
+                summary=$(jq -c '{status,reason,elapsed_ms,exchange_sha256,progress:(.progress |
+                  {phase,request_received,reply_received,finish_received,last_send_confirmed,send_failure})}' "$file")
+              fi
+              echo "Runner $KN_PAIR_ROLE $stage: $summary" | tee -a "$GITHUB_STEP_SUMMARY"
+            else
+              echo "Runner $KN_PAIR_ROLE $stage: stage did not complete." | tee -a "$GITHUB_STEP_SUMMARY"
+            fi
+          done
+          if [[ -f "$KN_OUTPUT/small-stage.json" ]] && jq -e '.status == "PASS"' "$KN_OUTPUT/small-stage.json" >/dev/null; then
+            proof=$(jq -er '.exchange_sha256 | strings | select(test("^[0-9a-f]{64}$"))' "$KN_OUTPUT/small-stage.json")
+            echo "small_$KN_PAIR_ROLE=$proof" >> "$GITHUB_OUTPUT"
+          fi
           value=$(jq -er '
             if .role != env.KN_PAIR_ROLE or .run_id != env.GITHUB_RUN_ID or .run_attempt != env.GITHUB_RUN_ATTEMPT then "FAIL"
             elif .status == "PASS" and (.exchange_sha256 | strings | test("^[0-9a-f]{64}$"))
             then "PASS/" + .exchange_sha256
             elif .status == "INCONCLUSIVE" and (.reason | IN("stun-mapping-unavailable", "remote-rendezvous-timeout",
-                 "remote-rendezvous-expired", "exchange-timeout", "udp-delivery-unconfirmed"))
+                 "remote-rendezvous-expired", "peer-path-not-ready", "exchange-timeout", "udp-delivery-unconfirmed"))
             then "INCONCLUSIVE/" + .reason
             else "FAIL" end' "$KN_OUTPUT/result.json")
           echo "$KN_PAIR_ROLE=$value" >> "$GITHUB_OUTPUT"
@@ -428,6 +448,8 @@ jobs:
           JOB_STATUS: ${{ needs.cloud-pair.result }}
           ROLE_A: ${{ needs.cloud-pair.outputs.a }}
           ROLE_B: ${{ needs.cloud-pair.outputs.b }}
+          SMALL_A: ${{ needs.cloud-pair.outputs.small_a }}
+          SMALL_B: ${{ needs.cloud-pair.outputs.small_b }}
         run: |
           set -euo pipefail
           status=FAIL
@@ -442,6 +464,14 @@ jobs:
             else
               detail="The two exchange digests did not match."
             fi
+          fi
+          if [[ -n "$SMALL_A" && -n "$SMALL_B" && "$SMALL_A" == "$SMALL_B" ]]; then
+            echo "15-byte UDP exchange: PASS. Both peers confirmed SHA-256 $SMALL_A." | tee -a "$GITHUB_STEP_SUMMARY"
+          elif [[ "$status" == PASS || ( -n "$SMALL_A" && -n "$SMALL_B" ) ]]; then
+            status=FAIL
+            detail="The short exchange did not produce matching proofs."
+          else
+            echo "15-byte UDP exchange: both matching proofs were not available." | tee -a "$GITHUB_STEP_SUMMARY"
           fi
           echo "Cloud-to-cloud UDP: $status. $detail" | tee -a "$GITHUB_STEP_SUMMARY"
           test "$status" != FAIL
