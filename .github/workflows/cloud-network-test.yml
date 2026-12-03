@@ -446,7 +446,11 @@ jobs:
               sleep 1
             done
           fi
-          echo "Runner $KN_PAIR_ROLE UDP packet measurement: FAIL. Complete counts are unavailable." | tee -a "$GITHUB_STEP_SUMMARY"
+          reason=unavailable
+          if [[ -f "${KN_OUTPUT:-}/counter-failed.json" ]]; then
+            reason=$(jq -r '.reason | select(test("^[a-z-]{1,40}$"))' "$KN_OUTPUT/counter-failed.json")
+          fi
+          echo "Runner $KN_PAIR_ROLE UDP packet measurement: FAIL ($reason)." | tee -a "$GITHUB_STEP_SUMMARY"
           exit 1
 
   cloud-pair-result:
