@@ -1,0 +1,137 @@
+name: Cloud network diagnostics
+
+on:
+  push:
+    branches: [diagnostics/cloud-test]
+  workflow_dispatch:
+    inputs:
+      client_node_id:
+        description: Optional public KonoNexus node ID for a live UDP test
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  RELEASE_COMMIT: 430d2e443401314450e2ac5f46fa8368e674f236
+  RELEASE_TAG: v0.1.0-alpha.34-tester
+
+jobs:
+  routed-nat:
+    name: Linux routed NAT
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.RELEASE_COMMIT }}
+          path: release-source
+          persist-credentials: false
+      - name: Build the release source
+        working-directory: release-source
+        run: |
+          test "$(git rev-parse HEAD)" = "$RELEASE_COMMIT"
+          cargo build --locked --no-default-features --bin kononexus_sdk_host
+      - name: Exchange messages across a Linux NAT router
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo bash .github/scripts/test-cloud-nat.sh "$PWD/release-source/target/debug/kononexus_sdk_host" | tee "$RUNNER_TEMP/nat-report.txt"
+          cat "$RUNNER_TEMP/nat-report.txt" >> "$GITHUB_STEP_SUMMARY"
+
+  windows-peer:
+    name: Windows release and external UDP
+    runs-on: windows-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Verify the published Windows SDK
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $zip = 'KonoNexus-0.1.0-alpha.34-Network-Tester-Windows-x64.zip'
+          gh release download $env:RELEASE_TAG --repo $env:GITHUB_REPOSITORY --pattern $zip --dir $env:RUNNER_TEMP
+          if ($LASTEXITCODE) { throw 'Release download failed' }
+          $archive = Join-Path $env:RUNNER_TEMP $zip
+          if ((Get-FileHash $archive).Hash -ne '5ac32d81570078b20e579a256985b5889d398fd80710c270472e3732feb504f5') { throw 'Release ZIP checksum mismatch' }
+          $package = Join-Path $env:RUNNER_TEMP 'kn-package'
+          Expand-Archive -LiteralPath $archive -DestinationPath $package
+          $sdk = (Get-ChildItem $package -Recurse -File -Filter kononexus_sdk_host.exe)
+          if (@($sdk).Count -ne 1 -or (Get-FileHash $sdk.FullName).Hash -ne 'dafa7c44d2be43c38b57798b2c8270fc71ea35a46356230e54c31ccb2136416b') { throw 'SDK checksum mismatch' }
+          if ((Get-Content (Join-Path $sdk.DirectoryName 'QUALIFIED-BUILD.txt') -Raw).Trim() -ne "0.1.0-alpha.34+git.$env:RELEASE_COMMIT") { throw 'Build identity mismatch' }
+          "KN_SDK=$($sdk.FullName)" >> $env:GITHUB_ENV
+      - name: Exercise the Windows release on the cloud VM
+        run: |
+          node .github/scripts/test-packaged-transport.cjs "$env:KN_SDK"
+          if ($LASTEXITCODE) { throw 'Packaged transport failed' }
+          'Windows release passed five loopback deliveries, restart and packet-loss recovery on this VM.' >> $env:GITHUB_STEP_SUMMARY
+      - name: Check for a public IPv4 assigned to this VM
+        id: address
+        env:
+          DISPATCH_PEER: ${{ inputs.client_node_id }}
+          PUSH_MESSAGE: ${{ github.event.head_commit.message }}
+        run: |
+          $peer = $env:DISPATCH_PEER
+          if (!$peer -and $env:PUSH_MESSAGE -match '(?m)^KonoNexus-Test-Peer: (knp1[0-9a-f]{40})\s*$') { $peer = $Matches[1] }
+          if (!$peer) { 'External UDP was not requested for this run.' >> $env:GITHUB_STEP_SUMMARY; exit 0 }
+          if ($peer -cnotmatch '^knp1[0-9a-f]{40}$') { throw 'Invalid client node ID' }
+          $candidates = @()
+          try {
+            $uri = 'http://169.254.169.254/metadata/instance/network/interface/0/ipv4/ipAddress/0/publicIpAddress?api-version=2025-04-07&format=text'
+            $candidates += [string](Invoke-RestMethod -Uri $uri -NoProxy -Headers @{ Metadata = 'true' } -TimeoutSec 4)
+          } catch { Write-Host 'No public address returned for the primary VM interface.' }
+          $candidates += @(Get-NetIPAddress -AddressFamily IPv4 -AddressState Preferred | Select-Object -ExpandProperty IPAddress)
+          foreach ($candidate in $candidates) {
+            $ip = $candidate.Trim()
+            if (!$ip) { continue }
+            node -e "process.exit(require('./.github/scripts/cloud-windows-peer.cjs').publicIpv4(process.argv[1]) ? 0 : 1)" "$ip"
+            if ($LASTEXITCODE -eq 0) {
+              "KN_VM_IP=$ip" >> $env:GITHUB_ENV
+              "KN_PEER=$peer" >> $env:GITHUB_ENV
+              'assigned=true' >> $env:GITHUB_OUTPUT
+              exit 0
+            }
+          }
+          'External UDP: INCONCLUSIVE. No public IPv4 assignment could be verified for this VM.' | Tee-Object -FilePath $env:GITHUB_STEP_SUMMARY -Append
+          exit 0
+      - name: Start the peer for the authenticated client
+        if: steps.address.outputs.assigned == 'true'
+        id: peer
+        run: |
+          $dir = (New-Item -ItemType Directory (Join-Path $env:RUNNER_TEMP 'kn-rendezvous')).FullName
+          $script = (Resolve-Path '.github/scripts/cloud-windows-peer.cjs').Path
+          $arguments = ('"{0}" "{1}" "{2}" {3} {4}' -f $script, $env:KN_SDK, $dir, $env:KN_VM_IP, $env:KN_PEER)
+          $server = Start-Process -FilePath (Get-Command node).Source -ArgumentList $arguments -WindowStyle Hidden -PassThru
+          $ready = Join-Path $dir 'ready.json'
+          for ($i = 0; $i -lt 30 -and !(Test-Path -LiteralPath $ready); $i++) {
+            if ($server.HasExited) { throw 'SDK peer exited before listening' }
+            Start-Sleep -Seconds 1
+          }
+          if (!(Test-Path -LiteralPath $ready)) { throw 'SDK peer failed to start' }
+          "ready=$ready" >> $env:GITHUB_OUTPUT
+          "KN_RESULT=$(Join-Path $dir 'result.json')" >> $env:GITHUB_ENV
+      - name: Share the one-time rendezvous
+        if: steps.address.outputs.assigned == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: kononexus-cloud-peer-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ steps.peer.outputs.ready }}
+          retention-days: 1
+          if-no-files-found: error
+      - name: Record the external UDP result
+        if: steps.address.outputs.assigned == 'true'
+        run: |
+          for ($i = 0; $i -lt 255 -and !(Test-Path -LiteralPath $env:KN_RESULT); $i++) { Start-Sleep -Seconds 1 }
+          if (!(Test-Path -LiteralPath $env:KN_RESULT)) { throw 'Peer did not report an outcome' }
+          $report = Get-Content $env:KN_RESULT -Raw
+          "External UDP: $report" | Tee-Object -FilePath $env:GITHUB_STEP_SUMMARY -Append
+          if (($report | ConvertFrom-Json).status -notin @('PASS','INCONCLUSIVE')) { throw 'External trial failed' }
