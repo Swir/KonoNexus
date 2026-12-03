@@ -18,9 +18,8 @@ permissions:
   contents: read
 
 env:
-  RELEASE_COMMIT: 430d2e443401314450e2ac5f46fa8368e674f236
-  RELEASE_TAG: v0.1.0-alpha.34-tester
-  PEER_COMMIT: 0b74ca69b9793fa69b12917ab771eec1e9937086
+  RELEASE_COMMIT: 6e0881a0c8a1e995310ce7754f0fb36a74143156
+  RELEASE_TAG: v0.1.0-alpha.35-tester
 
 jobs:
   routed-nat:
@@ -63,20 +62,26 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          $zip = 'KonoNexus-0.1.0-alpha.34-Network-Tester-Windows-x64.zip'
+          $version = '0.1.0-alpha.35'
+          $zip = "KonoNexus-$version-Network-Tester-Windows-x64.zip"
+          $release = gh release view $env:RELEASE_TAG --repo $env:GITHUB_REPOSITORY --json assets,isPrerelease | ConvertFrom-Json
+          if ($LASTEXITCODE -or !$release.isPrerelease) { throw 'Could not verify the published prerelease' }
+          $archiveDigest = ($release.assets | Where-Object name -CEQ $zip).digest
+          $sdkDigest = ($release.assets | Where-Object name -CEQ 'kononexus_sdk_host.exe').digest
+          if ($archiveDigest -cnotmatch '^sha256:[0-9a-f]{64}$' -or $sdkDigest -cnotmatch '^sha256:[0-9a-f]{64}$') { throw 'Missing published SHA-256 digests' }
           gh release download $env:RELEASE_TAG --repo $env:GITHUB_REPOSITORY --pattern $zip --dir $env:RUNNER_TEMP
           if ($LASTEXITCODE) { throw 'Release download failed' }
           $archive = Join-Path $env:RUNNER_TEMP $zip
-          if ((Get-FileHash $archive).Hash -ne '5ac32d81570078b20e579a256985b5889d398fd80710c270472e3732feb504f5') { throw 'Release ZIP checksum mismatch' }
+          if ((Get-FileHash $archive).Hash -ne $archiveDigest.Substring(7)) { throw 'Release ZIP checksum mismatch' }
           $package = Join-Path $env:RUNNER_TEMP 'kn-package'
           Expand-Archive -LiteralPath $archive -DestinationPath $package
           $sdk = (Get-ChildItem $package -Recurse -File -Filter kononexus_sdk_host.exe)
-          if (@($sdk).Count -ne 1 -or (Get-FileHash $sdk.FullName).Hash -ne 'dafa7c44d2be43c38b57798b2c8270fc71ea35a46356230e54c31ccb2136416b') { throw 'SDK checksum mismatch' }
-          if ((Get-Content (Join-Path $sdk.DirectoryName 'QUALIFIED-BUILD.txt') -Raw).Trim() -ne "0.1.0-alpha.34+git.$env:RELEASE_COMMIT") { throw 'Build identity mismatch' }
+          if (@($sdk).Count -ne 1 -or (Get-FileHash $sdk.FullName).Hash -ne $sdkDigest.Substring(7)) { throw 'SDK checksum mismatch' }
+          if ((Get-Content (Join-Path $sdk.DirectoryName 'QUALIFIED-BUILD.txt') -Raw).Trim() -ne "$version+git.$env:RELEASE_COMMIT") { throw 'Build identity mismatch' }
           "KN_SDK=$($sdk.FullName)" >> $env:GITHUB_ENV
       - name: Exercise the Windows release on the cloud VM
         run: |
-          node .github/scripts/test-packaged-transport.cjs "$env:KN_SDK"
+          node .github/scripts/test-packaged-transport.cjs "$env:KN_SDK" --limit-udp
           if ($LASTEXITCODE) { throw 'Packaged transport failed' }
           'Windows release passed five loopback deliveries, restart and packet-loss recovery on this VM.' >> $env:GITHUB_STEP_SUMMARY
       - name: Check for a public IPv4 assigned to this VM
@@ -152,15 +157,15 @@ jobs:
           persist-credentials: false
       - uses: actions/checkout@v4
         with:
-          ref: ${{ env.PEER_COMMIT }}
+          ref: ${{ env.RELEASE_COMMIT }}
           path: release-source
           persist-credentials: false
       - name: Build the mapped-socket test against the candidate
         working-directory: release-source
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD)" = "$PEER_COMMIT"
-          echo "Cloud peer source commit: $PEER_COMMIT" >> "$GITHUB_STEP_SUMMARY"
+          test "$(git rev-parse HEAD)" = "$RELEASE_COMMIT"
+          echo "Cloud peer source commit: $RELEASE_COMMIT" >> "$GITHUB_STEP_SUMMARY"
           install -D ../.github/scripts/cloud-mapped-peer.rs .github/scripts/cloud-mapped-peer.rs
           cat >> src/node.rs <<'RUST'
 

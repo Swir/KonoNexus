@@ -151,7 +151,7 @@ struct Progress {
     request_received: bool,
     reply_received: bool,
     finish_received: bool,
-    last_send_confirmed: bool,
+    measured_send_confirmed: bool,
     send_failure: Option<&'static str>,
 }
 
@@ -164,7 +164,7 @@ async fn send_confirmed(
     progress: &mut Progress,
 ) -> Result<()> {
     progress.phase = phase;
-    progress.last_send_confirmed = false;
+    progress.measured_send_confirmed = false;
     let id = app
         .send(peer.to_owned(), data.into_bytes())
         .await
@@ -178,7 +178,7 @@ async fn send_confirmed(
         {
             RelayAppEvent::Delivered(r) if r.peer_node_id == peer && r.message_id == id => {
                 delivered = true;
-                progress.last_send_confirmed = true;
+                progress.measured_send_confirmed = true;
             }
             RelayAppEvent::Failed(f) if f.peer_node_id == peer && f.message_id == id => {
                 progress.send_failure = Some(match f.reason {
@@ -480,22 +480,25 @@ async fn run(output: &Path, participant: Participant) -> Result<Value> {
     )
     .await
     .map_err(|_| Fail("udp-bind-failed"))?;
-    if matches!(participant, Participant::Pair(_)) {
+    let diagnostics = if matches!(participant, Participant::Pair(_)) {
         let port = node
             .local_addr()
             .map_err(|_| Fail("local-socket-error"))?
             .port();
         atomic_json(output, "local-socket.json", &json!({"udp_port": port}))
             .map_err(|_| Fail("local-socket-write-error"))?;
-    }
+        Some(
+            node.configure_diagnostics_handle()
+                .map_err(|_| Fail("runtime-setup-failed"))?,
+        )
+    } else {
+        None
+    };
     let mapped = discover(&node.socket)
         .await
         .ok_or(Inconclusive("stun-mapping-unavailable"))?;
     let mut app = node
         .configure_relay_app_handle(64)
-        .map_err(|_| Fail("runtime-setup-failed"))?;
-    let diagnostics = node
-        .configure_diagnostics_handle()
         .map_err(|_| Fail("runtime-setup-failed"))?;
     let marker = hex::encode(random::<[u8; 32]>());
     let issued = now_ms()?;
@@ -543,7 +546,8 @@ async fn run(output: &Path, participant: Participant) -> Result<Value> {
                     expires_at_ms: expires,
                 };
                 publish(json!(local))?;
-                pair_exchange(&mut app, &diagnostics, output, &local, deadline).await?
+                let diagnostics = diagnostics.as_ref().ok_or(Fail("runtime-setup-failed"))?;
+                pair_exchange(&mut app, diagnostics, output, &local, deadline).await?
             }
         };
         // Allow retransmission if the client's final receipt was lost.

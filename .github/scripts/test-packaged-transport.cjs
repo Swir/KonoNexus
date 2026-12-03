@@ -122,7 +122,8 @@ async function exchange(from, to, bytes) {
 }
 
 async function main() {
-  assert.equal(process.argv.length, 3, 'Usage: node test-packaged-transport.cjs <sdk-host>');
+  const limitUdp = process.argv[3] === '--limit-udp';
+  assert.equal(process.argv.length, limitUdp ? 4 : 3, 'Usage: node test-packaged-transport.cjs <sdk-host> [--limit-udp]');
   const exe = path.resolve(process.argv[2]);
   const root = await fs.realpath(os.tmpdir());
   const dir = await fs.mkdtemp(path.join(root, 'kononexus-transport-'));
@@ -136,9 +137,14 @@ async function main() {
     proxy = dgram.createSocket('udp4');
     let blocked = false;
     let dropped = 0;
+    let oversized = 0;
     proxy.on('error', error => { failure ??= error; });
     proxy.on('message', (packet, source) => {
       if (source.address !== loopback || (source.port !== a.port && source.port !== b.port)) return;
+      if (limitUdp && packet.length > 1472) {
+        oversized++;
+        return;
+      }
       if (blocked) {
         dropped++;
         return;
@@ -150,7 +156,7 @@ async function main() {
     await listening;
     const via = loopback + ':' + proxy.address().port;
     await connectBoth(a, b, via);
-    await exchange(a, b, Buffer.from('KonoNexus ' + randomUUID()));
+    await exchange(a, b, limitUdp ? randomBytes(230) : Buffer.from('KonoNexus ' + randomUUID()));
     await exchange(b, a, randomBytes(32 * 1024));
 
     blocked = true;
@@ -174,6 +180,7 @@ async function main() {
     await stopHost(b);
     await stopHost(a);
     console.log(`Verified 5 loopback deliveries with receipts, B's persistent identity after restart, and recovery after ${dropped} dropped UDP datagrams.`);
+    if (limitUdp) console.log(`The proxy enforced a 1472-byte UDP payload limit throughout the test. Oversized datagrams dropped: ${oversized}.`);
   } finally {
     // A failed bind already closes the socket.
     if (proxy) {
