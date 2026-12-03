@@ -119,27 +119,42 @@ fn lower_hex(value: &str, length: usize) -> bool {
             .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
 }
 
-async fn exchange(app: &mut RelayAppHandle, peer: &str, marker: &str) -> Result<String> {
-    let initial = loop {
-        let message = app.recv().await.ok_or(Fail("runtime-channel-closed"))?;
-        if message.peer_node_id == peer {
-            break message.data;
-        }
-    };
-    let prefix = format!("{SCHEMA}|{marker}|request|");
-    let challenge = std::str::from_utf8(&initial)
+fn valid_node_id(id: &str) -> bool {
+    id.strip_prefix("knp1").is_some_and(|s| lower_hex(s, 40))
+}
+
+fn run_number(name: &str) -> Result<String> {
+    std::env::var(name)
         .ok()
-        .and_then(|data| data.strip_prefix(&prefix))
-        .filter(|s| lower_hex(s, 64))
-        .ok_or(Fail("wrong-challenge-bytes"))?;
-    let reply = format!("{SCHEMA}|{marker}|reply|{challenge}").into_bytes();
-    let finish = format!("{SCHEMA}|{marker}|finish|{challenge}").into_bytes();
+        .filter(|s| {
+            !s.is_empty()
+                && s.len() <= 20
+                && !s.starts_with('0')
+                && s.bytes().all(|c| c.is_ascii_digit())
+        })
+        .ok_or(Fail("invalid-run-metadata"))
+}
+
+fn now_ms() -> Result<u64> {
+    Ok(SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|_| Fail("clock-error"))?
+        .as_millis() as u64)
+}
+
+// A receipt and the peer's next message may arrive in either order.
+async fn send_confirmed(
+    app: &mut RelayAppHandle,
+    peer: &str,
+    data: String,
+    expect: Option<String>,
+) -> Result<()> {
     let id = app
-        .send(peer.to_owned(), reply)
+        .send(peer.to_owned(), data.into_bytes())
         .await
         .map_err(|_| Fail("sdk-send-rejected"))?;
-    let (mut delivered, mut finished) = (false, false);
-    while !(delivered && finished) {
+    let (mut delivered, mut received) = (false, expect.is_none());
+    while !(delivered && received) {
         match app
             .next_event()
             .await
@@ -152,37 +167,165 @@ async fn exchange(app: &mut RelayAppHandle, peer: &str, marker: &str) -> Result<
                 return Err(Inconclusive("udp-delivery-unconfirmed"))
             }
             RelayAppEvent::Message(m) if m.peer_node_id == peer => {
-                if m.data != finish {
+                if expect.as_deref().map(str::as_bytes) != Some(m.data.as_slice()) {
                     return Err(Fail("wrong-message-bytes"));
                 }
-                finished = true;
+                received = true;
             }
             _ => {}
         }
     }
+    Ok(())
+}
+
+async fn exchange(
+    app: &mut RelayAppHandle,
+    peer: &str,
+    schema: &str,
+    marker: &str,
+    initiator: bool,
+) -> Result<String> {
+    let prefix = format!("{schema}|{marker}|request|");
+    let challenge = if initiator {
+        hex::encode(random::<[u8; 32]>())
+    } else {
+        let initial = loop {
+            let message = app.recv().await.ok_or(Fail("runtime-channel-closed"))?;
+            if message.peer_node_id == peer {
+                break message.data;
+            }
+        };
+        std::str::from_utf8(&initial)
+            .ok()
+            .and_then(|data| data.strip_prefix(&prefix))
+            .filter(|s| lower_hex(s, 64))
+            .ok_or(Fail("wrong-challenge-bytes"))?
+            .to_owned()
+    };
+    let reply = format!("{schema}|{marker}|reply|{challenge}");
+    let finish = format!("{schema}|{marker}|finish|{challenge}");
+    if initiator {
+        send_confirmed(app, peer, format!("{prefix}{challenge}"), Some(reply)).await?;
+        send_confirmed(app, peer, finish, None).await?;
+    } else {
+        send_confirmed(app, peer, reply, Some(finish)).await?;
+    }
     Ok(hex::encode(Sha256::digest(format!("{marker}/{challenge}"))))
 }
 
-async fn run(output: &Path) -> Result<Value> {
-    let peer = std::env::var("KN_PEER").map_err(|_| Fail("invalid-client-id"))?;
-    if !peer.strip_prefix("knp1").is_some_and(|s| lower_hex(s, 40)) {
-        return Err(Fail("invalid-client-id"));
+const PAIR_SCHEMA: &str = "kononexus/cloud-pair-udp/v1";
+
+#[derive(Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum Role {
+    A,
+    B,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PairReady {
+    schema: String,
+    run_id: String,
+    run_attempt: String,
+    role: Role,
+    node_id: String,
+    ipv4: Ipv4Addr,
+    udp_port: u16,
+    marker: String,
+    issued_at_ms: u64,
+    expires_at_ms: u64,
+}
+
+async fn remote_manifest(output: &Path) -> Result<PairReady> {
+    use std::io::{ErrorKind, Read};
+    let path = output.join("remote.json");
+    loop {
+        match std::fs::File::open(&path) {
+            Ok(file) => {
+                let mut bytes = Vec::new();
+                file.take(4097)
+                    .read_to_end(&mut bytes)
+                    .map_err(|_| Fail("remote-read-error"))?;
+                if bytes.len() > 4096 {
+                    return Err(Fail("invalid-remote-rendezvous"));
+                }
+                return serde_json::from_slice(&bytes)
+                    .map_err(|_| Fail("invalid-remote-rendezvous"));
+            }
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                tokio::time::sleep(Duration::from_millis(100)).await
+            }
+            Err(_) => return Err(Fail("remote-read-error")),
+        }
     }
-    let run_number = |name| {
-        std::env::var(name)
-            .ok()
-            .filter(|s| {
-                !s.is_empty()
-                    && s.len() <= 20
-                    && !s.starts_with('0')
-                    && s.bytes().all(|c| c.is_ascii_digit())
-            })
-            .ok_or(Fail("invalid-run-metadata"))
+}
+
+async fn pair_exchange(
+    app: &mut RelayAppHandle,
+    output: &Path,
+    local: &PairReady,
+    deadline: Instant,
+) -> Result<String> {
+    let remote = timeout_at(deadline, remote_manifest(output))
+        .await
+        .map_err(|_| Inconclusive("remote-rendezvous-timeout"))??;
+    let now = now_ms()?;
+    if remote.schema != PAIR_SCHEMA
+        || remote.run_id != local.run_id
+        || remote.run_attempt != local.run_attempt
+        || remote.role == local.role
+        || remote.node_id == local.node_id
+        || !valid_node_id(&remote.node_id)
+        || !lower_hex(&remote.marker, 64)
+        || remote.marker == local.marker
+        || !public_v4(remote.ipv4)
+        || remote.udp_port == 0
+        || (remote.ipv4, remote.udp_port) == (local.ipv4, local.udp_port)
+        || remote.expires_at_ms.checked_sub(remote.issued_at_ms)
+            != Some(LIFETIME.as_millis() as u64)
+        || remote.issued_at_ms > now.saturating_add(10_000)
+    {
+        return Err(Fail("invalid-remote-rendezvous"));
+    }
+    if now >= remote.expires_at_ms {
+        return Err(Inconclusive("remote-rendezvous-expired"));
+    }
+    let end = deadline.min(Instant::now() + Duration::from_millis(remote.expires_at_ms - now));
+    let (a, b) = if local.role == Role::A {
+        (local, &remote)
+    } else {
+        (&remote, local)
     };
+    let marker = format!("{}/{}", a.marker, b.marker);
+    timeout_at(end, async {
+        let endpoint = SocketAddrV4::new(remote.ipv4, remote.udp_port);
+        app.connect(remote.node_id.clone(), vec![SocketAddr::V4(endpoint)])
+            .await
+            .map_err(|_| Fail("sdk-connect-rejected"))?;
+        exchange(
+            app,
+            &remote.node_id,
+            PAIR_SCHEMA,
+            &marker,
+            local.role == Role::A,
+        )
+        .await
+    })
+    .await
+    .map_err(|_| Inconclusive("exchange-timeout"))?
+}
+
+enum Participant {
+    External(String),
+    Pair(Role),
+}
+
+async fn run(output: &Path, participant: Participant) -> Result<Value> {
     let run_id = run_number("GITHUB_RUN_ID")?;
     let run_attempt = run_number("GITHUB_RUN_ATTEMPT")?;
     let identity = NodeIdentity::generate();
-    let server_id = identity.node_id();
+    let node_id = identity.node_id();
     let mut node = KonoNode::bind(
         identity,
         (Ipv4Addr::UNSPECIFIED, 0).into(),
@@ -198,22 +341,43 @@ async fn run(output: &Path) -> Result<Value> {
         .configure_relay_app_handle(64)
         .map_err(|_| Fail("runtime-setup-failed"))?;
     let marker = hex::encode(random::<[u8; 32]>());
-    let issued = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_err(|_| Fail("clock-error"))?
-        .as_millis() as u64;
+    let issued = now_ms()?;
+    let expires = issued + LIFETIME.as_millis() as u64;
     let deadline = Instant::now() + LIFETIME;
     // Moving the node to its normal runtime preserves the bound socket and NAT mapping.
     let mut runtime = tokio::spawn(node.run());
     let serve = async {
-        atomic_json(output, "ready.json", &json!({
-            "schema": SCHEMA, "run_id": run_id, "run_attempt": run_attempt, "issued_at_ms": issued,
-            "expires_at_ms": issued + LIFETIME.as_millis() as u64, "ipv4": mapped.ip(), "udp_port": mapped.port(),
-            "marker": marker, "server_node_id": server_id, "client_node_id": peer,
-        })).map_err(|_| Fail("ready-write-error"))?;
-        let digest = timeout_at(deadline, exchange(&mut app, &peer, &marker))
-            .await
-            .map_err(|_| Inconclusive("exchange-timeout"))??;
+        let publish = |manifest| {
+            atomic_json(output, "ready.json", &manifest).map_err(|_| Fail("ready-write-error"))
+        };
+        let digest = match participant {
+            Participant::External(peer) => {
+                publish(json!({
+                    "schema": SCHEMA, "run_id": run_id, "run_attempt": run_attempt, "issued_at_ms": issued,
+                    "expires_at_ms": expires, "ipv4": mapped.ip(), "udp_port": mapped.port(),
+                    "marker": marker, "server_node_id": node_id, "client_node_id": peer,
+                }))?;
+                timeout_at(deadline, exchange(&mut app, &peer, SCHEMA, &marker, false))
+                    .await
+                    .map_err(|_| Inconclusive("exchange-timeout"))??
+            }
+            Participant::Pair(role) => {
+                let local = PairReady {
+                    schema: PAIR_SCHEMA.into(),
+                    run_id: run_id.clone(),
+                    run_attempt: run_attempt.clone(),
+                    role,
+                    node_id,
+                    ipv4: *mapped.ip(),
+                    udp_port: mapped.port(),
+                    marker,
+                    issued_at_ms: issued,
+                    expires_at_ms: expires,
+                };
+                publish(json!(local))?;
+                pair_exchange(&mut app, output, &local, deadline).await?
+            }
+        };
         // Allow retransmission if the client's final receipt was lost.
         sleep_until(deadline.min(Instant::now() + Duration::from_secs(2))).await;
         Ok(
@@ -229,19 +393,56 @@ async fn run(output: &Path) -> Result<Value> {
     result
 }
 
-#[tokio::test]
-#[ignore = "live GitHub runner diagnostic requiring a fresh output directory and an expected peer"]
-async fn cloud_exchange() {
+async fn report(config: Result<Participant>) {
     let output = std::env::var_os("KN_OUTPUT").expect("missing-output-directory");
     let output = Path::new(&output);
-    let outcome = match run(output).await {
+    let role = match &config {
+        Ok(Participant::Pair(role)) => Some(*role),
+        _ => None,
+    };
+    let outcome = match config {
+        Ok(p) => run(output, p).await,
+        Err(e) => Err(e),
+    };
+    let mut outcome = match outcome {
         Ok(report) => report,
         Err(Inconclusive(reason)) => json!({"status": "INCONCLUSIVE", "reason": reason}),
         Err(Fail(reason)) => json!({"status": "FAIL", "reason": reason}),
     };
+    if let Some(role) = role {
+        outcome["role"] = json!(role);
+        if let (Ok(id), Ok(attempt)) = (
+            run_number("GITHUB_RUN_ID"),
+            run_number("GITHUB_RUN_ATTEMPT"),
+        ) {
+            outcome["run_id"] = json!(id);
+            outcome["run_attempt"] = json!(attempt);
+        }
+    }
     assert!(
         atomic_json(output, "result.json", &outcome).is_ok(),
         "result-write-error"
     );
     assert_ne!(outcome["status"], "FAIL", "cloud-exchange-failed");
+}
+
+#[tokio::test]
+#[ignore = "live GitHub runner diagnostic requiring a fresh output directory and an expected peer"]
+async fn cloud_exchange() {
+    let peer = std::env::var("KN_PEER")
+        .ok()
+        .filter(|p| valid_node_id(p))
+        .map(Participant::External);
+    report(peer.ok_or(Fail("invalid-client-id"))).await;
+}
+
+#[tokio::test]
+#[ignore = "live GitHub runner diagnostic requiring the opposite role's same-run artifact"]
+async fn cloud_pair() {
+    let config = match std::env::var("KN_PAIR_ROLE").as_deref() {
+        Ok("a") => Ok(Participant::Pair(Role::A)),
+        Ok("b") => Ok(Participant::Pair(Role::B)),
+        _ => Err(Fail("invalid-pair-role")),
+    };
+    report(config).await;
 }
